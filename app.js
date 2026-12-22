@@ -8,20 +8,21 @@
 //     happens to match a preset song.
 // Compilation / sample resolution live in src/prepare.js (shared with
 // the headless verification tools). Master volume is a plain
-// GainNode on this side; the worklet protocol is unchanged apart
-// from the additive neutralMix flag and the per-module user volume
-// sliders (init field moduleGains + live 'moduleGain' messages,
-// applied in the worklet on top of whichever staging is in effect).
+// GainNode on this side; the worklet protocol carries one op stream
+// per channel (prepare.js workletChannels) plus the module-level
+// setup ops, and the per-module user volume sliders (init field
+// moduleGains + live 'moduleGain' messages, applied in the worklet
+// on top of whichever staging is in effect).
 
 import { tickToSec } from './compiler.js';
-import { compileSong, resolveSamples, computeLoopPeriod, workletSamples } from './prepare.js';
+import { compileSong, resolveSamples, workletChannels, workletSamples } from './prepare.js';
 import { highlightText } from './editor-highlight.js';
 import { mixGainsFor } from './mix-gains.js';
 import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js';
 
 const $ = (id) => document.getElementById(id);
 let ctx = null, node = null, gainNode = null;
-let current = null; // { name, source, song, built, sampleData, missing, status, loopPeriodTick, totalSec }
+let current = null; // { name, source, song, built, sampleData, missing, status, totalSec }
 const sampleStore = new Map(); // lowercase name -> { name, data: ArrayBuffer }
 
 // ---------- per-module volume sliders ----------
@@ -310,7 +311,6 @@ function loadMMLText(text, name, source) {
     name, source,
     song: compiled.song, built: compiled.built,
     sampleData: {}, missing: [], status: [],
-    loopPeriodTick: computeLoopPeriod(compiled.song),
   };
   refreshSamples();
   // Editor line marks reflect the editor's own text; preset loads do
@@ -480,8 +480,11 @@ $('play').addEventListener('click', async () => {
   }
   node.port.postMessage({
     type: 'init',
-    modules: current.built.modules, ops: current.built.ops, tempoMap: current.built.tempoMap,
-    totalTicks: current.built.totalTicks, loopPeriodTick: current.loopPeriodTick,
+    modules: current.built.modules,
+    channels: workletChannels(current.song, current.built),
+    setupOps: current.built.setupOps,
+    tempoMap: current.built.tempoMap,
+    totalTicks: current.built.totalTicks,
     samples: workletSamples(current.sampleData),
     missingSamples: current.missing,
     wasmBinary: ensureNode.wasmBinary || undefined,

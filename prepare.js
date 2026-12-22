@@ -1,7 +1,8 @@
 // Song preparation shared by the browser UI (src/app.js) and the
-// headless verification tools: compile MML text, build the merged op
-// stream, and resolve the SPW samples the song references against a
-// store of user-supplied files. No DOM / Web Audio dependencies.
+// headless verification tools: compile MML text, build the
+// per-channel op streams, and resolve the SPW samples the song
+// references against a store of user-supplied files. No DOM /
+// Web Audio dependencies.
 //
 // Sample store shape: Map<lowercase file name, { name, data }> where
 // data is an ArrayBuffer (browser) or Buffer (Node) holding the raw
@@ -59,36 +60,47 @@ export function resolveSamples(song, store) {
   return { sampleData, missing, status };
 }
 
-// Song loop PERIOD in ticks, following the genuine driver
-// (third_party/mmldrv2src chipdrv/mmldrv.cpp): the ¥ command
+// Per-channel op streams for the worklet init message — the
+// player's loop model IS the genuine driver's (third_party/
+// mmldrv2src chipdrv/mmldrv.cpp): the ¥ command
 // (MMLDRV_CMD_LOOP) records a PER-CHANNEL loop point, and at each
-// channel's end-of-data (MMLDRV_CMD_EOD) the sequencer jumps back
-// to it immediately, resetting nothing else. A channel's loop
-// period is therefore (its totalTicks - its loopTick), and in a
-// well-formed song every channel agrees on it — VALKEN: 28416
-// ticks on all 29 channels, although the channel TOTALS differ
-// (28416 / 28452 / 28560; the differences are pre-loop rests in
-// the offset/delayed channels). Because all periods are equal,
-// the merged op stream is exactly periodic with that period:
-// every op at tick X recurs at X + period (VALKEN's stream even
-// carries no ops beyond tick 28416; the 28560 max total is pure
-// trailing rest). The player therefore loops by PERIOD. The old
-// convention (most-common loop tick = 0, loop end = max total
-// 28560) made every VALKEN cycle 144 ticks (0.33 s at t136) too
-// long — dead time the user heard as a gap at the loop seam
-// (2026-12-22; measured in tools/measure-loop-gap.mjs).
-// Returns the most common per-channel period, or null when no
-// channel carries a loop point (the song does not loop).
-export function computeLoopPeriod(song) {
-  const counts = new Map();
-  for (const ch of song.channels) {
-    if (ch.loopTick === null || ch.loopTick === undefined) continue;
-    const period = ch.totalTicks - ch.loopTick;
-    if (period > 0) counts.set(period, (counts.get(period) || 0) + 1);
+// channel's own end-of-data (MMLDRV_CMD_EOD) the sequencer jumps
+// back to it immediately. Channels therefore loop independently,
+// each with period (its totalTicks - its loopTick); a channel with
+// no loop point stops at its end and stays silent, and the song
+// ends only when every channel has ended without looping.
+//
+// The worklet keeps one playback position per entry returned here
+// and wraps each stream at its own end, so songs whose channels
+// have unrelated periods (e.g. POINT_OF_NO_RETURN: most channels
+// period 73,728 ticks, four channels period 350,208, six more
+// period 69,696 — no usable common period) loop exactly as the
+// genuine driver plays them. The two earlier merged-stream models
+// are retired: repeating the most common period from tick 0 only
+// worked when every loop point sat at ~0 (VALKEN), and the
+// T_max / steady-state-window construction (computeLoop) fell back
+// to the single longest period when the periods had no usable LCM,
+// silencing every shorter channel after its first pass.
+//
+// Each entry: { module, ch, ops, loopStartTick, endTick } where
+// loopStartTick is the channel's ¥ point (null = no loop) and
+// endTick its own totalTicks. With { loops: false } every
+// loopStartTick is null — the one-pass form the offline
+// verification renders use (looping is orthogonal to what they
+// check). Module-level one-shot ops (buildSongOps' setupOps, e.g.
+// the YM2608 0x29 writes) travel separately in the init message
+// and never loop.
+export function workletChannels(song, built, { loops = true } = {}) {
+  const meta = new Map(song.channels.map(c => [`${c.module}:${c.ch}`, c]));
+  const out = [];
+  for (const co of built.channelOps || []) {
+    const ch = meta.get(`${co.module}:${co.ch}`);
+    const endTick = ch ? ch.totalTicks : (co.ops.length ? co.ops[co.ops.length - 1].tick : 0);
+    const loopStartTick = loops && ch && ch.loopTick !== null && ch.loopTick !== undefined && ch.totalTicks > ch.loopTick
+      ? ch.loopTick : null;
+    out.push({ module: co.module, ch: co.ch, ops: co.ops, loopStartTick, endTick });
   }
-  let period = null, best = 0;
-  for (const [p, c] of counts) if (c > best) { best = c; period = p; }
-  return period;
+  return out;
 }
 
 // The samples object for the worklet init message. `loop` MUST be

@@ -1,8 +1,13 @@
 // AudioWorklet engine for WEB版MMLDRV (Phase 1-2).
-// Receives the merged op stream for ALL modules (YM2151 + YM2608 + SPW)
-// plus decoded sample data, and renders everything from one sample clock.
-// Ops are dispatched in segments between op timestamps (sample-accurate
-// to the op, rendering in sub-blocks).
+// Receives ONE OP STREAM PER CHANNEL (all modules: YM2151 + YM2608
+// + SPW) plus decoded sample data, and renders everything from one
+// sample clock. Each channel stream has its own playback position
+// and wraps at its own end-of-data back to its own ¥ loop point —
+// the genuine driver's per-channel looping (chipdrv/mmldrv.cpp:
+// MMLDRV_CMD_LOOP / MMLDRV_CMD_EOD) — so channels with unrelated
+// periods loop independently and indefinitely, exactly as authored.
+// Ops are dispatched in segments between op timestamps
+// (sample-accurate to the op, rendering in sub-blocks).
 
 import { YM2151Core, YM2608Core } from './fm-core.js';
 import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js';
@@ -75,7 +80,16 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     super();
     this.ready = false;
     this.playing = false;
-    this.ops = []; this.opIdx = 0;
+    // Per-channel playback states (see initAsync): each is
+    // { ops, idx, offset, endFrame, hasLoop, loopStartFrame,
+    //   loopIdx, periodFrames, done }.
+    // `offset` is the global frame that currently maps to the
+    // channel's local frame 0; it advances by periodFrames at every
+    // wrap, so an op's global firing frame is op.at + offset.
+    this.channels = [];
+    this.progressCh = null; // channel state with the largest endFrame
+    // (drives the progress position and the 'looped' notification)
+    this.totalOps = 0;
     this.frame = 0; this.totalFrames = 0;
     this.cores = new Map(); // module -> {kind, core}
     this.spwFx = new Map(); // module -> SPWFx (EF reverb/echo for SPW modules)
@@ -86,7 +100,6 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     // messages; absent = 1 (no change). See tools/verify-module-gains.mjs.
     this.samples = new Map(); // file(lowercase) -> {ch0, ch1, rate}
     this.voices = [];
-    this.loopPeriodFrame = -1;
     this.missing = new Set();
     this.port.onmessage = (e) => this.onMsg(e.data);
   }
@@ -121,7 +134,8 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     }
     if (d.type === 'play') {
       if (!this.ready) { this.pendingPlay = true; return; }
-      this.opIdx = 0; this.frame = 0; this.voices = [];
+      for (const st of this.channels) { st.idx = 0; st.offset = 0; st.done = false; }
+      this.frame = 0; this.voices = [];
       for (const fx of this.spwFx.values()) fx.reset();
       this.playing = true;
       return;
@@ -188,29 +202,67 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     { // (original init body continues below)
       this.samples.clear();
       for (const [file, s] of Object.entries(d.samples)) this.samples.set(file.toLowerCase(), s);
-      // convert ops to frame positions; convert tick-based durations to seconds
-      this.ops = d.ops.map(o => {
+      // Convert each channel's ops to frame positions; convert
+      // tick-based durations to seconds. Ops keep their authored
+      // `tick` (the loop bookkeeping and tempo lookups use it).
+      const convert = (list) => list.map(o => {
         const out = { ...o, at: this.ticksToFrames(o.tick) };
         const spb = 60 / (this.tempoAt(o.tick) * QUARTER); // seconds per tick at this point
         if (o.delayTicks) out.delaySec = o.delayTicks * spb;
         if (o.riseSteps !== undefined) out.riseSec = (o.riseSteps && o.rateHz) ? o.riseSteps / (32 * o.rateHz) : 0;
         if (o.gateTicks && o.type === 'ssgEnv') out.gateSec = o.gateTicks * spb;
         return out;
-      });
-      this.ops.sort((a, b) => a.at - b.at);
+      }).sort((a, b) => a.at - b.at);
+      // Per-channel playback states. d.channels comes from
+      // prepare.js workletChannels(): { module, ch, ops,
+      // loopStartTick, endTick } per channel. d.setupOps are the
+      // module-level one-shot ops (buildSongOps setupOps, e.g. the
+      // YM2608 0x29 mode writes): they ride along as one extra
+      // stream with no loop point and end at their last op.
+      const mkState = (ops, loopStartTick, endTick) => {
+        const st = {
+          ops, idx: 0, offset: 0, done: false,
+          endFrame: this.ticksToFrames(endTick || 0),
+          hasLoop: false, loopStartFrame: -1, loopIdx: 0, periodFrames: 0,
+        };
+        if (typeof loopStartTick === 'number' && loopStartTick >= 0 && loopStartTick < (endTick || 0)) {
+          st.loopStartFrame = this.ticksToFrames(loopStartTick);
+          st.periodFrames = st.endFrame - st.loopStartFrame;
+          if (st.periodFrames > 0) {
+            st.hasLoop = true;
+            // First op of the loop segment: the first op whose
+            // authored tick reaches the loop point. (The converted
+            // list stays tick-ordered: ticksToFrames is monotonic
+            // and Array.sort is stable.)
+            const li = ops.findIndex(o => o.tick >= loopStartTick);
+            st.loopIdx = li < 0 ? ops.length : li;
+          }
+        }
+        return st;
+      };
+      this.channels = [];
+      for (const c of d.channels || [])
+        this.channels.push(mkState(convert(c.ops || []), c.loopStartTick, c.endTick));
+      if (Array.isArray(d.setupOps) && d.setupOps.length) {
+        const sops = convert(d.setupOps);
+        this.channels.push(mkState(sops, null, sops.length ? sops[sops.length - 1].tick : 0));
+      }
+      this.totalOps = this.channels.reduce((n, st) => n + st.ops.length, 0);
       this.totalFrames = this.ticksToFrames(d.totalTicks);
-      // Song loop PERIOD in frames (prepare.js computeLoopPeriod:
-      // the genuine per-channel looping makes the merged stream
-      // exactly periodic with this period). -1 = song does not loop.
-      this.loopPeriodFrame = (typeof d.loopPeriodTick === 'number' && d.loopPeriodTick > 0)
-        ? this.ticksToFrames(d.loopPeriodTick) : -1;
+      // The progress position follows the longest channel: its
+      // local frame position is the song position (it wraps at that
+      // channel's own loop point after the first pass).
+      this.progressCh = null;
+      for (const st of this.channels)
+        if (!this.progressCh || st.endFrame > this.progressCh.endFrame) this.progressCh = st;
       this.missing = new Set(d.missingSamples || []);
       this.ready = true;
-      this.port.postMessage({ type: 'ready', totalSec: this.totalFrames / sampleRate, ops: this.ops.length });
+      this.port.postMessage({ type: 'ready', totalSec: this.totalFrames / sampleRate, ops: this.totalOps });
     }
     if (this.pendingPlay) {
       this.pendingPlay = false;
-      this.opIdx = 0; this.frame = 0; this.voices = []; this.playing = true;
+      for (const st of this.channels) { st.idx = 0; st.offset = 0; st.done = false; }
+      this.frame = 0; this.voices = []; this.playing = true;
     }
   }
   dispatch(op) {
@@ -325,6 +377,36 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     }
     for (const fx of this.spwFx.values()) fx.process(outL, outR, frames);
   }
+  // Dispatch every op due at global frame <= upto, wrapping each
+  // channel at its own end-of-data as the genuine sequencer does:
+  // when a channel's ops are exhausted and the playhead reaches its
+  // endFrame, a looping channel jumps back to its loop point (its
+  // offset advances by one period and dispatch continues into the
+  // next cycle — the EOD ops at endFrame fire first, then the
+  // loop-segment ops that share the seam frame), and a non-looping
+  // channel is done. Voices and chip state are NOT touched by a
+  // wrap: SPW tails ring across the seam and are cut by the next
+  // note-on on their channel, as on the genuine path.
+  advance(upto) {
+    for (const st of this.channels) {
+      if (st.done) continue;
+      for (;;) {
+        while (st.idx < st.ops.length && st.ops[st.idx].at + st.offset <= upto)
+          this.dispatch(st.ops[st.idx++]);
+        if (st.idx < st.ops.length) break; // next op is in the future
+        if (upto - st.offset < st.endFrame) break; // trailing rest until EOD
+        if (!st.hasLoop) { st.done = true; break; }
+        st.offset += st.periodFrames;
+        st.idx = st.loopIdx;
+        if (st === this.progressCh) this.port.postMessage({ type: 'looped' });
+        // loop: the next cycle's first ops may already be due
+      }
+    }
+  }
+  anyChannelActive() {
+    for (const st of this.channels) if (!st.done) return true;
+    return false;
+  }
   process(inputs, outputs) {
     const out = outputs[0];
     const outL = out[0], outR = out[1] || out[0];
@@ -332,9 +414,21 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     let rendered = 0;
     const blockEnd = this.frame + outL.length;
     while (rendered < outL.length) {
+      const now = this.frame + rendered;
+      // Next segment boundary: the earliest pending op (or pending
+      // wrap) across all channels, or the end of the block.
       let nextAt = blockEnd;
-      if (this.opIdx < this.ops.length) nextAt = Math.min(nextAt, Math.max(this.frame + rendered, this.ops[this.opIdx].at));
-      const segLen = nextAt - (this.frame + rendered);
+      for (const st of this.channels) {
+        if (st.done) continue;
+        if (st.idx < st.ops.length) {
+          const t = st.ops[st.idx].at + st.offset;
+          if (t < nextAt) nextAt = Math.max(t, now);
+        } else if (st.hasLoop) {
+          const w = st.offset + st.endFrame;
+          if (w < nextAt) nextAt = Math.max(w, now);
+        }
+      }
+      const segLen = nextAt - now;
       if (segLen > 0) {
         const segL = outL.subarray(rendered, rendered + segLen);
         const segR = outR.subarray(rendered, rendered + segLen);
@@ -355,32 +449,24 @@ class MMLDrvEngine extends AudioWorkletProcessor {
         }
         rendered += segLen;
       }
-      while (this.opIdx < this.ops.length && this.ops[this.opIdx].at <= this.frame + rendered) {
-        this.dispatch(this.ops[this.opIdx++]);
-      }
-      if (segLen === 0 && this.opIdx >= this.ops.length) break;
-      if (this.frame + rendered >= this.totalFrames && this.opIdx >= this.ops.length) break;
+      this.advance(this.frame + rendered);
+      if (segLen === 0 && !this.anyChannelActive()) break; // nothing left to dispatch or await
     }
     this.frame += outL.length;
-    if ((this.frame & 0x3FFF) < outL.length) this.port.postMessage({ type: 'progress', sec: this.frame / sampleRate });
-    if (this.loopPeriodFrame > 0 && this.frame >= this.loopPeriodFrame) {
-      // Song loop: the merged stream is exactly periodic with the
-      // loop period (see prepare.js computeLoopPeriod), so wrap the
-      // playhead by one period and restart the op stream. The
-      // genuine sequencer jumps at each channel's end-of-data
-      // WITHOUT waiting for sounding voices, so voices are neither
-      // awaited nor cleared here: SPW tails ring across the seam
-      // and are cut by the next note-on on their channel, as on the
-      // original path. (The previous code looped at totalFrames =
-      // the longest channel TOTAL and only once every voice had
-      // died, inserting the offset channels' pre-loop rests — 144
-      // ticks = 0.33 s on VALKEN — plus any tail overhang as dead
-      // time into every cycle: the audible loop gap reported
-      // 2026-12-22, measured in tools/measure-loop-gap.mjs.)
-      this.frame -= this.loopPeriodFrame;
-      this.opIdx = 0;
-      this.port.postMessage({ type: 'looped' });
-    } else if (this.loopPeriodFrame <= 0 && this.frame >= this.totalFrames && this.voices.length === 0) {
+    if ((this.frame & 0x3FFF) < outL.length) {
+      // Position follows the longest channel: its local position
+      // within its current cycle (wraps at its own loop point).
+      let sec = this.frame / sampleRate;
+      if (this.progressCh) {
+        const local = Math.min(Math.max(this.frame - this.progressCh.offset, 0), this.progressCh.endFrame);
+        sec = local / sampleRate;
+      }
+      this.port.postMessage({ type: 'progress', sec });
+    }
+    // The song ends only when EVERY channel has ended without
+    // looping (the genuine end condition) and the last SPW voices
+    // have rung out.
+    if (!this.anyChannelActive() && this.voices.length === 0) {
       this.playing = false;
       this.port.postMessage({ type: 'ended' });
     }

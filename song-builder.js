@@ -1,6 +1,10 @@
-// Builds the merged, tick-sorted op stream for ALL modules of a song.
-// This is the simultaneous-playback unit: YM2151 + YM2608 + SPW ops are
-// interleaved on one timeline and consumed by a single worklet clock.
+// Builds the op streams for ALL modules of a song. The worklet
+// consumes ONE STREAM PER CHANNEL (built.channelOps, each with its
+// own playback position and loop point — the genuine driver's
+// per-channel looping), plus built.setupOps (module-level one-shot
+// ops such as the YM2608 0x29 mode write). built.ops remains the
+// tick-sorted merge of everything, kept for the compile fingerprint
+// and offline tools.
 import { YM2151Driver, OPM_CLOCK } from './ym2151.js';
 import { YM2608Driver } from './ym2608.js';
 import { SPWDriver } from './spw.js';
@@ -8,6 +12,15 @@ import { SPWDriver } from './spw.js';
 export function buildSongOps(song) {
   const modules = [];
   const allOps = [];
+  const setupOps = []; // module-level one-shot ops (not part of any
+  // channel's data): the YM2608 0x29 mode writes below. The worklet
+  // fires them once at playback start; they never loop.
+  const channelOps = []; // per-channel op lists (same objects' shape as
+  // the merged stream, before interleaving), aligned with the channels
+  // that produced ops. The worklet plays these as independent
+  // per-channel streams (genuine per-channel looping); FM register
+  // ops carry no `ch` field, so the merged stream cannot be split
+  // back apart — this per-channel view is the source of truth.
   const perModule = {};
   // YM2151 chip clocks follow the genuine Internal interface's slot
   // order (docs/SOFT_REF.md): the first YM2151 module (lowest module
@@ -40,6 +53,7 @@ export function buildSongOps(song) {
       throw e;
     }
     const ops = chanOps.map(o => ({ ...o, module: ch.module, chip }));
+    channelOps.push({ module: ch.module, ch: ch.ch, ops });
     perModule[ch.module] = perModule[ch.module] || { chip, ops: 0, notes: 0, channels: new Set() };
     perModule[ch.module].ops += ops.length;
     perModule[ch.module].notes += ch.events.filter(e => e.type === 'note').length;
@@ -53,8 +67,12 @@ export function buildSongOps(song) {
     // ymfm models it via its IRQ-enable/mode register, reset value
     // 0x1f = 3ch mode). Emit once per module at tick 0. The JS fallback
     // core ignores 0x29, so this is safe for both cores.
-    if (info.chip === 'YM2608') allOps.push({ tick: 0, module: +mod, chip: info.chip, addr: 0x29, data: 0x80 });
+    if (info.chip === 'YM2608') {
+      const op = { tick: 0, module: +mod, chip: info.chip, addr: 0x29, data: 0x80 };
+      allOps.push(op);
+      setupOps.push(op);
+    }
   }
   allOps.sort((a, b) => a.tick - b.tick);
-  return { ops: allOps, modules, totalTicks: song.totalTicks, tempoMap: song.tempoMap, title: song.title };
+  return { ops: allOps, modules, totalTicks: song.totalTicks, tempoMap: song.tempoMap, title: song.title, channelOps, setupOps };
 }
