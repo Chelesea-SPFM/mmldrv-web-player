@@ -59,15 +59,36 @@ export function resolveSamples(song, store) {
   return { sampleData, missing, status };
 }
 
-// Most common channel loop tick (the app's loop-point convention).
-export function computeLoopTick(song) {
+// Song loop PERIOD in ticks, following the genuine driver
+// (third_party/mmldrv2src chipdrv/mmldrv.cpp): the ¥ command
+// (MMLDRV_CMD_LOOP) records a PER-CHANNEL loop point, and at each
+// channel's end-of-data (MMLDRV_CMD_EOD) the sequencer jumps back
+// to it immediately, resetting nothing else. A channel's loop
+// period is therefore (its totalTicks - its loopTick), and in a
+// well-formed song every channel agrees on it — VALKEN: 28416
+// ticks on all 29 channels, although the channel TOTALS differ
+// (28416 / 28452 / 28560; the differences are pre-loop rests in
+// the offset/delayed channels). Because all periods are equal,
+// the merged op stream is exactly periodic with that period:
+// every op at tick X recurs at X + period (VALKEN's stream even
+// carries no ops beyond tick 28416; the 28560 max total is pure
+// trailing rest). The player therefore loops by PERIOD. The old
+// convention (most-common loop tick = 0, loop end = max total
+// 28560) made every VALKEN cycle 144 ticks (0.33 s at t136) too
+// long — dead time the user heard as a gap at the loop seam
+// (2026-12-22; measured in tools/measure-loop-gap.mjs).
+// Returns the most common per-channel period, or null when no
+// channel carries a loop point (the song does not loop).
+export function computeLoopPeriod(song) {
   const counts = new Map();
-  for (const ch of song.channels)
-    if (ch.loopTick !== null && ch.loopTick !== undefined)
-      counts.set(ch.loopTick, (counts.get(ch.loopTick) || 0) + 1);
-  let loopTick = null, best = 0;
-  for (const [t, c] of counts) if (c > best) { best = c; loopTick = t; }
-  return loopTick;
+  for (const ch of song.channels) {
+    if (ch.loopTick === null || ch.loopTick === undefined) continue;
+    const period = ch.totalTicks - ch.loopTick;
+    if (period > 0) counts.set(period, (counts.get(period) || 0) + 1);
+  }
+  let period = null, best = 0;
+  for (const [p, c] of counts) if (c > best) { best = c; period = p; }
+  return period;
 }
 
 // The samples object for the worklet init message. `loop` MUST be

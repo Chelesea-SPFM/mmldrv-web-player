@@ -86,7 +86,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     // messages; absent = 1 (no change). See tools/verify-module-gains.mjs.
     this.samples = new Map(); // file(lowercase) -> {ch0, ch1, rate}
     this.voices = [];
-    this.loopStartFrame = -1;
+    this.loopPeriodFrame = -1;
     this.missing = new Set();
     this.port.onmessage = (e) => this.onMsg(e.data);
   }
@@ -199,8 +199,11 @@ class MMLDrvEngine extends AudioWorkletProcessor {
       });
       this.ops.sort((a, b) => a.at - b.at);
       this.totalFrames = this.ticksToFrames(d.totalTicks);
-      this.loopStartFrame = d.loopTick !== null && d.loopTick !== undefined && d.loopTick < d.totalTicks
-        ? this.ticksToFrames(d.loopTick) : -1;
+      // Song loop PERIOD in frames (prepare.js computeLoopPeriod:
+      // the genuine per-channel looping makes the merged stream
+      // exactly periodic with this period). -1 = song does not loop.
+      this.loopPeriodFrame = (typeof d.loopPeriodTick === 'number' && d.loopPeriodTick > 0)
+        ? this.ticksToFrames(d.loopPeriodTick) : -1;
       this.missing = new Set(d.missingSamples || []);
       this.ready = true;
       this.port.postMessage({ type: 'ready', totalSec: this.totalFrames / sampleRate, ops: this.ops.length });
@@ -360,17 +363,26 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     }
     this.frame += outL.length;
     if ((this.frame & 0x3FFF) < outL.length) this.port.postMessage({ type: 'progress', sec: this.frame / sampleRate });
-    if (this.frame >= this.totalFrames && this.voices.length === 0) {
-      if (this.loopStartFrame >= 0) {
-        // loop: rewind ops to loop point
-        this.opIdx = this.ops.findIndex(o => o.at >= this.loopStartFrame);
-        if (this.opIdx < 0) this.opIdx = this.ops.length;
-        this.frame = this.loopStartFrame;
-        this.port.postMessage({ type: 'looped' });
-      } else {
-        this.playing = false;
-        this.port.postMessage({ type: 'ended' });
-      }
+    if (this.loopPeriodFrame > 0 && this.frame >= this.loopPeriodFrame) {
+      // Song loop: the merged stream is exactly periodic with the
+      // loop period (see prepare.js computeLoopPeriod), so wrap the
+      // playhead by one period and restart the op stream. The
+      // genuine sequencer jumps at each channel's end-of-data
+      // WITHOUT waiting for sounding voices, so voices are neither
+      // awaited nor cleared here: SPW tails ring across the seam
+      // and are cut by the next note-on on their channel, as on the
+      // original path. (The previous code looped at totalFrames =
+      // the longest channel TOTAL and only once every voice had
+      // died, inserting the offset channels' pre-loop rests — 144
+      // ticks = 0.33 s on VALKEN — plus any tail overhang as dead
+      // time into every cycle: the audible loop gap reported
+      // 2026-12-22, measured in tools/measure-loop-gap.mjs.)
+      this.frame -= this.loopPeriodFrame;
+      this.opIdx = 0;
+      this.port.postMessage({ type: 'looped' });
+    } else if (this.loopPeriodFrame <= 0 && this.frame >= this.totalFrames && this.voices.length === 0) {
+      this.playing = false;
+      this.port.postMessage({ type: 'ended' });
     }
     return true;
   }

@@ -14,13 +14,13 @@
 // applied in the worklet on top of whichever staging is in effect).
 
 import { tickToSec } from './compiler.js';
-import { compileSong, resolveSamples, computeLoopTick, workletSamples } from './prepare.js';
+import { compileSong, resolveSamples, computeLoopPeriod, workletSamples } from './prepare.js';
 import { highlightText } from './editor-highlight.js';
 import { mixGainsFor } from './mix-gains.js';
 
 const $ = (id) => document.getElementById(id);
 let ctx = null, node = null, gainNode = null;
-let current = null; // { name, source, song, built, sampleData, missing, status, loopTick, totalSec }
+let current = null; // { name, source, song, built, sampleData, missing, status, loopPeriodTick, totalSec }
 const sampleStore = new Map(); // lowercase name -> { name, data: ArrayBuffer }
 
 // ---------- per-module volume sliders ----------
@@ -30,9 +30,33 @@ const sampleStore = new Map(); // lowercase name -> { name, data: ArrayBuffer }
 // the defaults reproduce the previous behaviour exactly; the sliders
 // only exist so the user can rebalance e.g. SPW against the FM
 // modules for songs loaded as user MML (whose approved balance, if
-// any, is not applied). Values persist per module number across song
-// loads within the session.
+// any, is not applied). Values are remembered PER SONG in this
+// browser (localStorage, keyed by a hash of the MML text), so a
+// balance tuned by ear comes back the next time the same song is
+// loaded, and one song's tuning never leaks into another.
 const userGainDb = {};
+let gainStoreKey = null;
+function songGainKey(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return 'mmldrv-gains:' + (h >>> 0).toString(16) + ':' + text.length;
+}
+function saveUserGains() {
+  if (!gainStoreKey) return;
+  try {
+    if (Object.keys(userGainDb).length) localStorage.setItem(gainStoreKey, JSON.stringify(userGainDb));
+    else localStorage.removeItem(gainStoreKey);
+  } catch { /* storage unavailable (private mode etc.): session-only */ }
+}
+function restoreUserGains(text) {
+  gainStoreKey = songGainKey(text);
+  for (const k of Object.keys(userGainDb)) delete userGainDb[k];
+  try {
+    const saved = JSON.parse(localStorage.getItem(gainStoreKey) || '{}');
+    for (const [k, v] of Object.entries(saved))
+      if (Number.isFinite(v)) userGainDb[k] = Math.max(-24, Math.min(24, v));
+  } catch { /* corrupted/unavailable: start flat */ }
+}
 const dbToLin = (dbv) => Math.pow(10, dbv / 20);
 const fmtDb = (dbv) => (dbv > 0 ? '+' : dbv < 0 ? '' : '±') + dbv.toFixed(1) + ' dB';
 function userGainsForInit() {
@@ -70,6 +94,7 @@ function renderModuleGains() {
     slider.addEventListener('input', () => {
       userGainDb[m.module] = parseFloat(slider.value);
       val.textContent = fmtDb(userGainDb[m.module]);
+      saveUserGains();
       postModuleGain(m.module); // live: reaches the worklet mixer immediately
     });
     box.appendChild(row);
@@ -77,6 +102,7 @@ function renderModuleGains() {
 }
 $('resetGains').addEventListener('click', () => {
   for (const k of Object.keys(userGainDb)) delete userGainDb[k];
+  saveUserGains(); // forgets this song's saved balance too
   renderModuleGains();
   if (node && current) for (const m of current.built.modules) postModuleGain(m.module);
 });
@@ -278,11 +304,12 @@ function loadMMLText(text, name, source) {
     if (e.line && source !== 'preset') markErrorLine(e.line);
     return;
   }
+  restoreUserGains(text);
   current = {
     name, source,
     song: compiled.song, built: compiled.built,
     sampleData: {}, missing: [], status: [],
-    loopTick: computeLoopTick(compiled.song),
+    loopPeriodTick: computeLoopPeriod(compiled.song),
   };
   refreshSamples();
   // Editor line marks reflect the editor's own text; preset loads do
@@ -431,7 +458,7 @@ $('play').addEventListener('click', async () => {
   node.port.postMessage({
     type: 'init',
     modules: current.built.modules, ops: current.built.ops, tempoMap: current.built.tempoMap,
-    totalTicks: current.built.totalTicks, loopTick: current.loopTick,
+    totalTicks: current.built.totalTicks, loopPeriodTick: current.loopPeriodTick,
     samples: workletSamples(current.sampleData),
     missingSamples: current.missing,
     wasmBinary: ensureNode.wasmBinary || undefined,
