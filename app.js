@@ -17,6 +17,7 @@ import { tickToSec } from './compiler.js';
 import { compileSong, resolveSamples, computeLoopPeriod, workletSamples } from './prepare.js';
 import { highlightText } from './editor-highlight.js';
 import { mixGainsFor } from './mix-gains.js';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js';
 
 const $ = (id) => document.getElementById(id);
 let ctx = null, node = null, gainNode = null;
@@ -331,6 +332,28 @@ function loadMMLText(text, name, source) {
 async function addSampleFiles(fileList) {
   let added = 0;
   for (const f of [...fileList]) {
+    if (/\.zip$/i.test(f.name)) {
+      // ZIP archives are unpacked in place (src/zip-extract.js, no
+      // external libraries); the .wav/.mpd entries inside register
+      // under their BASE name, folder hierarchy ignored, matching
+      // the usual name-based sample resolution (2026-12-22).
+      try {
+        const { entries, failures } = await extractZipEntries(await f.arrayBuffer(), inflateRawViaDecompressionStream);
+        let zipAdded = 0, skipped = 0;
+        for (const e of entries) {
+          const base = e.name.split(/[\\/]/).pop();
+          if (!/\.(wav|mpd)$/i.test(base)) { skipped++; continue; }
+          sampleStore.set(base.toLowerCase(), { name: base, data: e.data });
+          zipAdded++;
+        }
+        for (const fl of failures) log(`⚠ ZIP内エントリ読込失敗: ${fl.name}（${fl.error}）`);
+        log(`ZIP展開: ${f.name} から ${zipAdded} 件追加${skipped ? `（対象外 ${skipped} 件をスキップ）` : ''}`);
+        added += zipAdded;
+      } catch (err) {
+        log(`⚠ ZIP読込失敗: ${f.name}（${err.message}）`);
+      }
+      continue;
+    }
     if (!/\.(wav|mpd)$/i.test(f.name)) continue;
     sampleStore.set(f.name.toLowerCase(), { name: f.name, data: await f.arrayBuffer() });
     added++;

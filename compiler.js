@@ -151,10 +151,13 @@ export function compileMML(text) {
 
     let m;
     if ((m = s.match(/^\|"(.*)"\s*$/))) { song.title = m[1]; continue; }
-    if ((m = s.match(/^\|M(\d+)\s+(\S+)\s*$/))) { song.modules[+m[1]] = m[2].toUpperCase(); continue; }
+    if ((m = s.match(/^\|M(\d+)\s*(\S+)\s*$/))) { song.modules[+m[1]] = m[2].toUpperCase(); continue; }
     if ((m = s.match(/^\|G(\d+)\s+(.*)$/))) {
       const targets = [];
-      for (const gm of m[2].matchAll(/M(\d+):([\d,]+)/g))
+      // genuine group definitions skip spaces around the ':' and the
+      // channel-list commas (mmlparser.cpp setupParse 'G': skipSpace()
+      // before every value and after every comma)
+      for (const gm of m[2].matchAll(/M(\d+)\s*:\s*([\d,\s]+?)(?=\s*M\d+\s*:|\s*$)/g))
         for (const ch of gm[2].split(',')) targets.push({ module: +gm[1], ch: +ch });
       song.groups[+m[1]] = targets; continue;
     }
@@ -162,7 +165,7 @@ export function compileMML(text) {
     if (s === '|v') { flags.volSwap = false; continue; }
     if (s.startsWith('|')) { diag('pipe:' + s.slice(0, 4)); continue; }
 
-    if ((m = s.match(/^@(\d+)\s*$/))) { flushTone(); pendingTone = { num: +m[1], rows: [], line: curLine }; continue; }
+    if ((m = s.match(/^@\s*(\d+)\s*$/))) { flushTone(); pendingTone = { num: +m[1], rows: [], line: curLine }; continue; }
     if (pendingTone && /^[\d\s]+$/.test(s)) {
       pendingTone.rows.push(s.split(/\s+/).map(Number));
       continue;
@@ -170,7 +173,13 @@ export function compileMML(text) {
     flushTone();
 
     if ((m = s.match(/^!(\d+)\s*(.*)$/))) { song.macros[m[1]] = m[2] || ''; continue; } // redefinition replaces the body for SUBSEQUENT lines (point-of-use)
-    if ((m = s.match(/^P(\d+),(\d+),([^,]*),([^,]*),(.+)$/))) {
+    // genuine getPcmFileName() calls skipSpace() after the module
+    // number, after each comma and after the PCM number, so
+    // "P5, 1,o5c,,pcm\01-kick.wav" (space after a comma) is legal
+    // there; the old regex required digits immediately after the
+    // commas and dropped the whole line as "unparsed" (user report,
+    // 2026-12-22). Fields 3/4 are [^,]* + trim, as before.
+    if ((m = s.match(/^P(\d+)\s*,\s*(\d+)\s*,([^,]*),([^,]*),(.+)$/))) {
       const mod = +m[1], num = +m[2];
       let baseMidi = 60; // default o4c
       const b = m[3].trim();
@@ -183,7 +192,7 @@ export function compileMML(text) {
     }
     if (/^import\s+/i.test(s)) { song.diagnostics.notes.push('import not resolved: ' + s); continue; }
 
-    if ((m = s.match(/^([MG])(\d+):([\d,]+)\s*(.*)$/))) {
+    if ((m = s.match(/^([MG])(\d+)\s*:\s*(\d+(?:\s*,\s*\d+)*)\s*(.*)$/))) {
       const body = expandMacrosAtUse(m[4] || ''); // point-of-use macro semantics (see above)
       let targets = [];
       if (m[1] === 'M') targets = m[3].split(',').map(ch => ({ module: +m[2], ch: +ch }));
@@ -304,7 +313,16 @@ function compileChannel(src, song, diag) {
   s = expandLoops(s);
 
   let i = 0;
+  const skipSp = () => { while (i < s.length && (s[i] === ' ' || s[i] === '\t')) i++; };
   const readNum = (signed = false) => {
+    // The genuine parser calls skipSpace() before essentially every
+    // value read (getValue/getLength call sites in mmlparser.cpp, and
+    // getLength() itself starts with skipSpace()), so a space or tab
+    // may precede any number: after a command letter, after a comma,
+    // after '^', before a note length, ... Mirror that here instead
+    // of requiring digits immediately (2026-12-22 whitespace audit;
+    // see the P-definition fix in compileMML).
+    skipSp();
     let j = i, out = '';
     if (signed && (s[j] === '+' || s[j] === '-')) out += s[j++];
     while (j < s.length && /[0-9]/.test(s[j])) out += s[j++];
@@ -313,11 +331,13 @@ function compileChannel(src, song, diag) {
   };
   const readParams = () => { // comma-separated signed numbers; leading comma allowed (L1,300,...)
     const params = [];
+    skipSp();
     if (s[i] === ',') i++;
     for (;;) {
-      const n = readNum(true);
+      const n = readNum(true); // readNum skips spaces after the comma
       if (n === null) break;
       params.push(n);
+      skipSp(); // genuine: skipSpace() before the ',' check
       if (s[i] === ',') { i++; continue; }
       break;
     }
@@ -598,6 +618,7 @@ function compileChannel(src, song, diag) {
     if (c === 'P') { i++; const n = readNum(false); events.push({ type: 'reg', tick: st.tick, kind: 'ssgMixer', value: n ?? 0 }); continue; }
     if (c === 'y') { // y<addr>,<data>
       i++; const a = readNum(false);
+      skipSp(); // genuine: skipSpace() before the ',' check
       if (s[i] === ',') { i++; const d = readNum(false); events.push({ type: 'reg', tick: st.tick, kind: 'raw', addr: a, value: d }); }
       else diag('yFM');
       continue;

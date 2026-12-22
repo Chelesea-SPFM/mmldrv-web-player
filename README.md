@@ -6,7 +6,7 @@ YM2151 / YM2608 / SPW(SPPCM) の複数モジュールを同時再生します
 
 **曲データは同梱していません。** お手持ちの MML をエディタに貼り付けて
 （または .mml ファイルを読み込んで）再生する使い方を想定しています。
-SPW を使う曲では、別途サンプルファイル（.wav / .mpd）の追加が必要です。
+SPW を使う曲では、別途サンプルファイル（.wav / .mpd）の追加が必要です（.zip のまま追加すれば中身を展開して登録します）。
 まず試す場合は、UI の「デモを読み込む」ボタンで同梱のデモ曲
 （`demo.mml`、動作確認用の自作フレーズ）が再生できます。
 
@@ -64,6 +64,7 @@ Chrome で http://127.0.0.1:8765/ を開いてください。
 
 - `index.html` — プレイヤー UI（MML エディタ内蔵）
 - `compiler.js` — mmldrv2 方言 MML コンパイラ
+- `src/zip-extract.js` — サンプル ZIP の展開（無圧縮 / deflate 対応、外部ライブラリ不使用）
 - `ym2151.js` / `ym2608.js` / `spw.js` — YM2151 / YM2608(FM+SSG) / SPW ドライバ
 - `worklet.js` ほか — AudioWorklet エンジンと FM コアアダプタ
   - `fmgen.js` / `fmgen.wasm` — fmgen 008（cisc 氏）を自前で WASM 化したもの（既定コア）
