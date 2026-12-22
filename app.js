@@ -14,11 +14,11 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js';
-import { compileSong, resolveSamples, workletChannels, workletSamples } from './prepare.js';
-import { highlightText } from './editor-highlight.js';
-import { mixGainsFor } from './mix-gains.js';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js';
+import { tickToSec } from './compiler.js?v=v8';
+import { compileSong, resolveSamples, workletChannels, workletSamples } from './prepare.js?v=v8';
+import { highlightText } from './editor-highlight.js?v=v8';
+import { mixGainsFor } from './mix-gains.js?v=v8';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v8';
 
 const $ = (id) => document.getElementById(id);
 let ctx = null, node = null, gainNode = null;
@@ -442,7 +442,7 @@ dz.addEventListener('drop', async (e) => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js');
+  await ctx.audioWorklet.addModule('worklet.js?v=v8');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -471,11 +471,11 @@ $('play').addEventListener('click', async () => {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v8')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v8')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
