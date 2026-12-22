@@ -14,16 +14,50 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v10';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile } from './prepare.js?v=v10';
-import { highlightText } from './editor-highlight.js?v=v10';
-import { mixGainsFor } from './mix-gains.js?v=v10';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v10';
+import { tickToSec } from './compiler.js?v=v11';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v11';
+import { highlightText } from './editor-highlight.js?v=v11';
+import { mixGainsFor } from './mix-gains.js?v=v11';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v11';
+import { encodeSjis } from './sjis-encode.js?v=v11';
+import { createStoreZip } from './zip-store.js?v=v11';
 
 const $ = (id) => document.getElementById(id);
 let ctx = null, node = null, gainNode = null;
 let current = null; // { name, source, song, built, sampleData, missing, status, totalSec }
 const sampleStore = new Map(); // lowercase name -> { name, data: ArrayBuffer }
+
+// ---------- editor file identity (developer request, 2026-12-22) --
+// When an MML file is loaded into the editor (file picker or drag &
+// drop), its name and detected encoding are remembered: the name is
+// shown next to the file input, it is used as the song name when the
+// editor content is (re)loaded, and it becomes the file name of the
+// MML / bundle downloads.
+let editorFileName = null;
+let editorEncoding = 'shift_jis';
+
+// Decode an MML file buffer. Real mmldrv2 files are Shift_JIS, but
+// UTF-8 files exist too: when the buffer carries non-ASCII bytes AND
+// decodes as UTF-8 without errors it is UTF-8 (genuine Shift_JIS
+// kanji text is never valid UTF-8, so existing files keep decoding
+// exactly as before); anything else is Shift_JIS.
+function decodeMmlBuffer(buf) {
+  const bytes = new Uint8Array(buf);
+  let hasHigh = false;
+  for (let i = 0; i < bytes.length; i++) if (bytes[i] >= 0x80) { hasHigh = true; break; }
+  if (hasHigh) {
+    try { return { text: new TextDecoder('utf-8', { fatal: true }).decode(buf), encoding: 'utf-8' }; }
+    catch { /* not UTF-8: fall through to Shift_JIS */ }
+  }
+  return { text: new TextDecoder('shift_jis').decode(buf), encoding: 'shift_jis' };
+}
+function renderEditorFileName() {
+  const el = $('editorFileName');
+  if (!el) return;
+  el.textContent = editorFileName
+    ? `編集中のファイル: ${editorFileName}（${editorEncoding === 'utf-8' ? 'UTF-8' : 'Shift_JIS'}）`
+    : '';
+}
 
 // ---------- per-module volume sliders ----------
 // userGainDb: module number -> user offset in dB (default 0). The
@@ -234,18 +268,42 @@ document.querySelectorAll('.fsBtn').forEach(b => b.addEventListener('click', () 
 function loadFromEditor() {
   const text = ta.value;
   if (!text.trim()) { $('status').textContent = 'MMLが空です'; return false; }
-  loadMMLText(text, '貼り付けMML', 'paste');
+  loadMMLText(text, editorFileName || '貼り付けMML', 'paste');
   return !!current;
 }
 function loadAndPlay() { if (loadFromEditor()) $('play').click(); }
 
 // ---------- diagnostics / info rendering ----------
+// Store keys of the samples the CURRENT song actually uses
+// (references resolved ok, plus the real file behind a .wav twin),
+// for the ● marks in the sample list.
+function usedStoreKeys() {
+  const keys = new Set();
+  if (!current) return keys;
+  for (const s of current.status) {
+    if (s.state === 'ok') keys.add(s.file.toLowerCase());
+    else if (s.state === 'twin') keys.add(s.via.toLowerCase());
+  }
+  return keys;
+}
+// The loaded-samples list: every file in the store, ● on the ones
+// the current song references (developer request, 2026-12-22).
+function storeListItems() {
+  if (!sampleStore.size) return [];
+  const used = usedStoreKeys();
+  const items = ['<li class="note">— 読込済みサンプル（● = この曲で使用中）—</li>'];
+  for (const entry of sampleStore.values())
+    items.push(used.has(entry.name.toLowerCase())
+      ? `<li><span class="st-used">●</span> ${entry.name}</li>`
+      : `<li><span class="note">○</span> ${entry.name}</li>`);
+  return items;
+}
 function renderInfo() {
   const diag = $('diag');
   if (!current) {
     $('songInfo').textContent = 'まだ曲が読み込まれていません';
     diag.innerHTML = '';
-    $('sampleList').innerHTML = '';
+    $('sampleList').innerHTML = storeListItems().join('');
     $('play').disabled = true;
     renderModuleGains();
     return;
@@ -268,15 +326,16 @@ function renderInfo() {
     html += `<div class="err">⚠ SPWサンプル ${current.missing.length} 件が未読込です（その音は鳴りません）: ${current.missing.join(', ')}</div>`;
   diag.innerHTML = html;
 
-  // per-sample status list
+  // per-reference status list: ● = this reference resolves (the
+  // song uses the sample), × = not loaded / failed
   const items = current.status.map(s => {
-    if (s.state === 'ok') return `<li><span class="st-ok">○</span> ${s.file}</li>`;
-    if (s.state === 'twin') return `<li><span class="st-twin">○</span> ${s.file}（${s.via} で代替）</li>`;
+    if (s.state === 'ok') return `<li><span class="st-used">●</span> ${s.file}</li>`;
+    if (s.state === 'twin') return `<li><span class="st-used">●</span> ${s.file}（${s.via} で代替）</li>`;
     if (s.state === 'error') return `<li><span class="st-missing">×</span> ${s.file}（デコード失敗: ${s.error}）</li>`;
     return `<li><span class="st-missing">×</span> ${s.file}（未読込）</li>`;
   });
-  $('sampleList').innerHTML = items.join('') +
-    (sampleStore.size ? `<li class="note">読込済みファイル: ${sampleStore.size} 件</li>` : '');
+  items.push(...storeListItems());
+  $('sampleList').innerHTML = items.join('');
   $('play').disabled = false;
   $('pos').textContent = `0:00.0 / ${fmtSec(tickToSec(song, built.totalTicks))}（tick 0 / ${built.totalTicks}）`;
   $('progFill').style.width = '0%';
@@ -284,7 +343,7 @@ function renderInfo() {
 }
 
 function refreshSamples() {
-  if (!current) return;
+  if (!current) { renderInfo(); return; } // still show the store list (● marks)
   const r = resolveSamples(current.song, sampleStore);
   current.sampleData = r.sampleData;
   current.missing = r.missing;
@@ -399,10 +458,36 @@ async function loadPresets() {
 }
 
 // ---------- input wiring ----------
+// One shared path for the file picker and every drop target: the
+// first MML-classified file goes into the editor (its name and
+// encoding are remembered), everything else (samples / ZIP
+// archives) goes to the sample store. No accept= filter anywhere
+// (iPad Safari would gray out uppercase .MML / .ZIP spellings), so
+// classification happens in code via classifyInputFile.
+async function loadMmlFile(f) {
+  const { text, encoding } = decodeMmlBuffer(await f.arrayBuffer());
+  editorFileName = f.name;
+  editorEncoding = encoding;
+  renderEditorFileName();
+  ta.value = text;
+  renderEditor();
+  loadMMLText(text, f.name, 'file');
+  if (encoding === 'utf-8')
+    log(`ℹ ${f.name} は UTF-8 として読み込みました（ダウンロード時は Shift_JIS に変換されます）`);
+}
+async function loadFiles(files) {
+  const mml = files.find(f => classifyInputFile(f.name) === 'mml');
+  const samples = files.filter(f => classifyInputFile(f.name) !== 'mml');
+  if (mml) await loadMmlFile(mml);
+  if (samples.length) await addSampleFiles(samples);
+}
 $('loadText').addEventListener('click', loadFromEditor);
 $('loadDemo').addEventListener('click', async () => {
   try {
     const text = await (await fetch('demo.mml')).text();
+    editorFileName = 'demo.mml'; // demo.mml is UTF-8 (fetch().text())
+    editorEncoding = 'utf-8';
+    renderEditorFileName();
     ta.value = text;
     renderEditor();
     loadMMLText(text, 'デモMML', 'paste');
@@ -414,20 +499,7 @@ $('loadDemo').addEventListener('click', async () => {
 $('mmlFile').addEventListener('change', async (e) => {
   const files = [...e.target.files];
   e.target.value = '';
-  if (!files.length) return;
-  // No accept= filter (iPad Safari would gray out uppercase .MML /
-  // .ZIP spellings), so sort the selection here instead: sample and
-  // ZIP files go to the sample store, the first remaining file is
-  // loaded as MML text (a compile failure is logged by loadMMLText).
-  const mml = files.find(f => classifyInputFile(f.name) === 'mml');
-  const samples = files.filter(f => classifyInputFile(f.name) !== 'mml');
-  if (mml) {
-    const text = new TextDecoder('shift_jis').decode(await mml.arrayBuffer());
-    $('mmlText').value = text;
-    renderEditor();
-    loadMMLText(text, mml.name, 'file');
-  }
-  if (samples.length) await addSampleFiles(samples);
+  if (files.length) await loadFiles(files);
 });
 $('sampleFiles').addEventListener('change', async (e) => {
   await addSampleFiles(e.target.files);
@@ -436,22 +508,61 @@ $('sampleFiles').addEventListener('change', async (e) => {
 const dz = $('dropZone');
 for (const ev of ['dragenter', 'dragover']) dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('over'); });
 for (const ev of ['dragleave', 'drop']) dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('over'); });
-dz.addEventListener('drop', async (e) => {
-  const files = [...e.dataTransfer.files];
-  const mml = files.find(f => /\.mml$/i.test(f.name));
-  if (mml) {
-    const text = new TextDecoder('shift_jis').decode(await mml.arrayBuffer());
-    $('mmlText').value = text;
-    renderEditor();
-    loadMMLText(text, mml.name, 'file');
-  }
-  await addSampleFiles(files);
+dz.addEventListener('drop', async (e) => { await loadFiles([...e.dataTransfer.files]); });
+// The editor pane itself is a drop target too (developer request,
+// 2026-12-22): dropping an .mml on the editor loads it there.
+const edPane = $('editor');
+for (const ev of ['dragenter', 'dragover']) edPane.addEventListener(ev, (e) => { e.preventDefault(); edPane.classList.add('over'); });
+for (const ev of ['dragleave', 'drop']) edPane.addEventListener(ev, (e) => { e.preventDefault(); edPane.classList.remove('over'); });
+edPane.addEventListener('drop', async (e) => { await loadFiles([...e.dataTransfer.files]); });
+
+// ---------- downloads (developer request, 2026-12-22) ----------
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+// The editor content, encoded as Shift_JIS (with CRLF line breaks)
+// under the remembered file name. A source file that was read as
+// UTF-8 is CONVERTED, and the conversion is stated in the log.
+function editorMmlBytes() {
+  const { bytes, replaced } = encodeSjis(ta.value);
+  if (editorEncoding === 'utf-8')
+    log('ℹ 元のファイルは UTF-8 で読み込んだため、ダウンロードは Shift_JIS に変換しています');
+  if (replaced)
+    log(`⚠ Shift_JIS に変換できない文字 ${replaced} 件を ? に置き換えました`);
+  return bytes;
+}
+$('downloadMml').addEventListener('click', () => {
+  if (!ta.value.trim()) { log('⚠ ダウンロードするMMLがエディタにありません'); return; }
+  const name = editorFileName || 'song.mml';
+  const bytes = editorMmlBytes();
+  downloadBlob(new Blob([bytes], { type: 'text/plain' }), name);
+  log(`⬇ MMLをダウンロードしました: ${name}（Shift_JIS / CRLF, ${bytes.length} バイト）`);
+});
+// The editor MML plus exactly the samples the current song uses
+// (the ● ones), as one store-format ZIP (src/zip-store.js).
+$('downloadBundle').addEventListener('click', () => {
+  if (!ta.value.trim()) { log('⚠ ダウンロードするMMLがエディタにありません'); return; }
+  const mmlName = editorFileName || 'song.mml';
+  const entries = [{ name: mmlName, data: editorMmlBytes() }];
+  const used = current ? usedSampleEntries(current.song, sampleStore) : [];
+  for (const e of used) entries.push({ name: e.name, data: new Uint8Array(e.data) });
+  const zip = createStoreZip(entries);
+  const zipName = mmlName.replace(/\.[^.]*$/, '') + '-bundle.zip';
+  downloadBlob(new Blob([zip], { type: 'application/zip' }), zipName);
+  log(`⬇ MML＋使用PCMをダウンロードしました: ${zipName}（MML 1 件 + サンプル ${used.length} 件${used.length ? ': ' + used.map(e => e.name).join(', ') : ''}）`);
 });
 
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v10');
+  await ctx.audioWorklet.addModule('worklet.js?v=v11');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -480,11 +591,11 @@ $('play').addEventListener('click', async () => {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v10')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v11')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v10')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v11')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({

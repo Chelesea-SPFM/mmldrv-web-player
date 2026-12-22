@@ -8,9 +8,9 @@
 // data is an ArrayBuffer (browser) or Buffer (Node) holding the raw
 // .wav / .mpd file bytes.
 
-import { compileMML } from './compiler.js?v=v10';
-import { buildSongOps } from './song-builder.js?v=v10';
-import { decodeSampleFile } from './mpd.js?v=v10';
+import { compileMML } from './compiler.js?v=v11';
+import { buildSongOps } from './song-builder.js?v=v11';
+import { decodeSampleFile } from './mpd.js?v=v11';
 
 // Compile + build. Throws on hard failures; soft problems are in
 // song.diagnostics (unsupported-command counts and notes).
@@ -72,6 +72,26 @@ export function resolveSamples(song, store) {
     }
   }
   return { sampleData, missing, status };
+}
+
+// The store entries a song actually uses, deduplicated, in
+// first-reference order: references resolved 'ok' contribute their
+// own store entry, '.mpd' references resolved through a '.wav' twin
+// contribute the TWIN's entry (that is the file that would sound).
+// Unresolvable / undecodable references contribute nothing. Used by
+// the UI's used-sample marks (●) and the MML+PCM bundle download.
+export function usedSampleEntries(song, store) {
+  const { status } = resolveSamples(song, store);
+  const seen = new Set();
+  const out = [];
+  for (const s of status) {
+    const key = s.state === 'ok' ? s.file.toLowerCase()
+      : s.state === 'twin' ? s.via.toLowerCase() : null;
+    if (!key || seen.has(key)) continue;
+    const entry = store.get(key);
+    if (entry) { seen.add(key); out.push(entry); }
+  }
+  return out;
 }
 
 // Per-channel op streams for the worklet init message — the

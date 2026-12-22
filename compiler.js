@@ -175,20 +175,49 @@ export function compileMML(text) {
   // editor UI. Neither changes what is compiled.
   let curLine = 0;
   try {
-  for (const rawLine of text.split(/\r?\n/)) {
+  // Line endings: the genuine parser (mmlparser.cpp) ends a line at
+  // the CR / LF bytes and treats CRLF as ONE terminator (skipLine
+  // consumes a second terminator byte). Split on CRLF | CR | LF so
+  // lone-CR files parse the same way. A 0x85 byte is NOT a line
+  // ending on either side: in the real song files it only appears as
+  // the trail byte of a Shift_JIS kanji (file(1) misreports it as a
+  // "NEL line terminator"), and after Shift_JIS decoding it never
+  // surfaces as U+0085. See docs/WHITESPACE_AUDIT.md.
+  for (const rawLine of text.split(/\r\n|\r|\n/)) {
     curLine++;
     let line = rawLine;
-    // strip // comments (whole-line or trailing); single '/' is the loop escape, keep it
-    const ci = line.indexOf('//');
-    if (ci >= 0) line = line.slice(0, ci);
+    // Genuine comment rule: in the streaming parser, ' and // both
+    // start a comment that runs to the end of the line, at ANY
+    // position (parse() / mmlParse() in mmlparser.cpp), whichever
+    // comes first; a single '/' is the loop escape, never a comment.
+    // The one exception kept here is the |" title line, whose text
+    // is data (real titles contain apostrophes, e.g. VALKEN's
+    // "We've gotta do it...").
+    if (!line.trimStart().startsWith('|"')) {
+      let cut = line.length;
+      const ci = line.indexOf('//');
+      if (ci >= 0) cut = Math.min(cut, ci);
+      const qi = line.indexOf("'");
+      if (qi >= 0) cut = Math.min(cut, qi);
+      line = line.slice(0, cut);
+    }
     const s = line.trim();
-    if (!s) { flushTone(); continue; }
-    if (s.startsWith("'")) continue; // ' comment line (also tone-def header comments)
+    if (!s) {
+      // Blank / comment-only lines do NOT terminate a tone
+      // definition: the genuine tone reader skips comment and blank
+      // lines between parameter rows (getToneParamater's comment in
+      // mmlparser.cpp). flushTone() is a no-op when nothing pends.
+      if (!pendingTone) flushTone();
+      continue;
+    }
 
     let m;
-    if ((m = s.match(/^\|"(.*)"\s*$/))) { song.title = m[1]; continue; }
-    if ((m = s.match(/^\|M(\d+)\s*(\S+)\s*$/))) { song.modules[+m[1]] = m[2].toUpperCase(); continue; }
-    if ((m = s.match(/^\|G(\d+)\s+(.*)$/))) {
+    // A section/header line also closes any pending tone definition
+    // (the genuine tone reader returns at the next construct); the
+    // calls below are no-ops when nothing is pending.
+    if ((m = s.match(/^\|"(.*)"\s*$/))) { flushTone(); song.title = m[1]; continue; }
+    if ((m = s.match(/^\|M(\d+)\s*(\S+)\s*$/))) { flushTone(); song.modules[+m[1]] = m[2].toUpperCase(); continue; }
+    if ((m = s.match(/^\|G(\d+)\s+(.*)$/))) { flushTone();
       const targets = [];
       // genuine group definitions skip spaces around the ':' and the
       // channel-list commas (mmlparser.cpp setupParse 'G': skipSpace()
@@ -197,9 +226,9 @@ export function compileMML(text) {
         for (const ch of gm[2].split(',')) targets.push({ module: +gm[1], ch: +ch });
       song.groups[+m[1]] = targets; continue;
     }
-    if (s === '|V') { flags.volSwap = true; continue; }
-    if (s === '|v') { flags.volSwap = false; continue; }
-    if (s.startsWith('|')) { diag('pipe:' + s.slice(0, 4)); continue; }
+    if (s === '|V') { flushTone(); flags.volSwap = true; continue; }
+    if (s === '|v') { flushTone(); flags.volSwap = false; continue; }
+    if (s.startsWith('|')) { flushTone(); diag('pipe:' + s.slice(0, 4)); continue; }
 
     if ((m = s.match(/^@\s*(\d+)\s*$/))) { flushTone(); pendingTone = { num: +m[1], rows: [], line: curLine }; continue; }
     if (pendingTone && /^[\d\s]+$/.test(s)) {
@@ -228,7 +257,7 @@ export function compileMML(text) {
     }
     if (/^import\s+/i.test(s)) { song.diagnostics.notes.push('import not resolved: ' + s); continue; }
 
-    if ((m = s.match(/^([MG])(\d+)\s*:\s*(\d+(?:\s*,\s*\d+)*)\s*(.*)$/))) {
+    if ((m = s.match(/^([MG])\s*(\d+)\s*:\s*(\d+(?:\s*,\s*\d+)*)\s*(.*)$/))) {
       const body = expandMacrosAtUse(m[4] || ''); // point-of-use macro semantics (see above)
       let targets = [];
       if (m[1] === 'M') targets = m[3].split(',').map(ch => ({ module: +m[2], ch: +ch }));
@@ -360,10 +389,30 @@ function compileChannel(src, song, diag) {
     // see the P-definition fix in compileMML).
     skipSp();
     let j = i, out = '';
-    if (signed && (s[j] === '+' || s[j] === '-')) out += s[j++];
+    if (signed && (s[j] === '+' || s[j] === '-')) {
+      out += s[j++];
+      // Genuine readers skipSpace() between the sign and the digits
+      // too (the getValue call sites after a sign: D/N, L's third
+      // parameter, ...), so "D- 5" reads as -5 there.
+      while (j < s.length && (s[j] === ' ' || s[j] === '\t')) j++;
+    }
     while (j < s.length && /[0-9]/.test(s[j])) out += s[j++];
     if (out === '' || out === '+' || out === '-') return null;
     i = j; return parseInt(out, 10);
+  };
+  // Genuine D / N (mmlparser.cpp): the '-' sign is only recognised
+  // IMMEDIATELY after the command letter; spaces may follow the sign
+  // ("D- 5" == -5) but not precede it, and '+' is not a sign at all.
+  // "D -5" / "D+5" are hard errors there (getValue meets a
+  // non-digit); here the value is simply not applied and the stray
+  // sign is reported by the main loop as an unknown character --
+  // the soft-diagnostic equivalent. Mirror the placement rule
+  // exactly instead of using the generic signed readNum.
+  const readStrictSigned = () => {
+    let sign = 1;
+    if (s[i] === '-') { sign = -1; i++; }
+    const n = readNum(false);
+    return n === null ? null : sign * n;
   };
   const readParams = () => { // comma-separated signed numbers; leading comma allowed (L1,300,...)
     const params = [];
@@ -435,14 +484,22 @@ function compileChannel(src, song, diag) {
 
     if ('abcdefg'.includes(c) || c === 'r') {
       i++;
+      // Genuine getTone(): skipSpace() between the note name and the
+      // accidental, so "c +4" is legal there (and now here).
+      skipSp();
       let acc = 0;
       if (s[i] === '+' || s[i] === '#') { acc = 1; i++; } else if (s[i] === '-') { acc = -1; i++; }
+      // Genuine getLength(): skipSpace() before the '%' / digits.
+      skipSp();
       let pct = null;
       if (s[i] === '%') { i++; pct = readNum(false); }
       let dur;
       if (pct !== null) { while (s[i] === '.') i++; dur = pct; } // source getLength: dots after a % length are ignored (not dotted)
       else dur = noteDuration();
       const isRest = c === 'r';
+      // Genuine tests the tie '&' after a skipSpace() past the
+      // length, so "c4 &c4" ties.
+      skipSp();
       const tied = s[i] === '&';
       if (!isRest) {
         const midi = (st.oct + 1) * 12 + SEMI[c] + acc + st.transpose;
@@ -480,18 +537,21 @@ function compileChannel(src, song, diag) {
       // parse inner notes with a mini state machine
       const saved = { oct: st.oct, len: st.len };
       let notes = [], k = 0, curOct = st.oct;
+      const skipSpIn = () => { while (k < inner.length && (inner[k] === ' ' || inner[k] === '\t')) k++; };
       while (k < inner.length) {
         const cc = inner[k];
-        if (cc === 'o') { k++; let n = ''; while (k < inner.length && /[0-9]/.test(inner[k])) n += inner[k++]; curOct = +n; continue; }
+        if (cc === 'o') { k++; skipSpIn(); let n = ''; while (k < inner.length && /[0-9]/.test(inner[k])) n += inner[k++]; if (n) curOct = +n; continue; }
         if (cc === '>') { curOct++; k++; continue; }
         if (cc === '<') { curOct--; k++; continue; }
         if ('abcdefg'.includes(cc)) {
-          k++; let acc = 0;
+          k++; skipSpIn(); let acc = 0; // genuine getTone(): skipSpace before the accidental
           if (inner[k] === '+' || inner[k] === '#') { acc = 1; k++; } else if (inner[k] === '-') { acc = -1; k++; }
+          skipSpIn(); // genuine getLength(): skipSpace before the length
           let num = ''; while (k < inner.length && /[0-9]/.test(inner[k])) num += inner[k++];
           let dots = 0; while (inner[k] === '.') { dots++; k++; }
           let dur = lengthToTicks(num ? +num : null, dots, saved.len);
-          if (inner[k] === '&') { k++; let n2 = ''; while (k < inner.length && /[0-9]/.test(inner[k])) n2 += inner[k++]; dur += lengthToTicks(n2 ? +n2 : null, 0, saved.len); }
+          skipSpIn(); // the in-brace '&' extension is also tested past a skipSpace
+          if (inner[k] === '&') { k++; skipSpIn(); let n2 = ''; while (k < inner.length && /[0-9]/.test(inner[k])) n2 += inner[k++]; dur += lengthToTicks(n2 ? +n2 : null, 0, saved.len); }
           notes.push({ midi: (curOct + 1) * 12 + SEMI[cc] + acc + st.transpose, dur });
           continue;
         }
@@ -579,6 +639,7 @@ function compileChannel(src, song, diag) {
     if (c === 'Q') { i++; const n = readNum(true); if (n !== null) st.qTick = n; continue; }
     if (c === 'v' || c === 'V') {
       const isV = c === 'V'; i++;
+      skipSp(); // genuine: skipSpace() between the letter and the +/-
       const rel = (s[i] === '+' || s[i] === '-') ? s[i] : null;
       const n = readNum(false);
       // Spec (mmldrv2.txt): default is V=0..127, v=0..15. The |V header
@@ -602,6 +663,7 @@ function compileChannel(src, song, diag) {
     }
     if (c === '@') {
       i++;
+      skipSp(); // genuine: skipSpace() after '@' before 'P' / the number
       if (s[i] === 'w' || s[i] === 'P') { const kind = s[i]; i++; readNum(false); diag('@' + kind); continue; }
       const n = readNum(false); if (n !== null) st.tone = n; continue;
     }
@@ -611,8 +673,8 @@ function compileChannel(src, song, diag) {
       else if (params.length === 1) { st.pan = params[0]; st.panLR = null; }
       continue;
     }
-    if (c === 'D') { i++; const n = readNum(true); if (n !== null) st.detune = n; continue; }
-    if (c === 'N') { i++; const n = readNum(true); if (n !== null) st.transpose = n; continue; }
+    if (c === 'D') { i++; const n = readStrictSigned(); if (n !== null) st.detune = n; continue; }
+    if (c === 'N') { i++; const n = readStrictSigned(); if (n !== null) st.transpose = n; continue; }
     if (c === 'E') {
       i++;
       if (s[i] === 'S') { i++; skipParams(); diag('ES'); continue; }

@@ -9,13 +9,13 @@
 // Ops are dispatched in segments between op timestamps
 // (sample-accurate to the op, rendering in sub-blocks).
 
-import { YM2151Core, YM2608Core } from './fm-core.js?v=v10';
-import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v10';
-import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v10';
-import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v10';
-import { SPWFx } from './spw-fx.js?v=v10';
-import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v10';
-import { QUARTER } from './compiler.js?v=v10';
+import { YM2151Core, YM2608Core } from './fm-core.js?v=v11';
+import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v11';
+import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v11';
+import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v11';
+import { SPWFx } from './spw-fx.js?v=v11';
+import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v11';
+import { QUARTER } from './compiler.js?v=v11';
 
 // SPW rule-D tail fade (seconds), per sample class: after key-off the
 // voice plays out the current sample pass, but under a raised-cosine

@@ -51,7 +51,8 @@ th,td{border:1px solid var(--line);padding:4px 10px;text-align:left}
 th{color:var(--sub);font-weight:600}
 ul.samples{list-style:none;margin:6px 0;padding:0;font-size:13px;font-family:ui-monospace,monospace}
 ul.samples li{padding:2px 0}
-.st-ok{color:var(--ok)}.st-missing{color:var(--err)}.st-twin{color:var(--warn)}
+.st-ok{color:var(--ok)}.st-missing{color:var(--err)}.st-twin{color:var(--warn)}.st-used{color:var(--ok);font-weight:700}
+#editor.over{border-color:var(--accent);box-shadow:inset 0 0 0 2px var(--accent)}
 #diag{font-size:13.5px;line-height:1.7}
 #diag .err{color:var(--err)}#diag .warn{color:var(--warn)}
 #log{background:#12141d;border:1px solid var(--line);border-radius:10px;padding:10px;font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap;height:110px;overflow:auto}
@@ -95,8 +96,11 @@ input[type=range]{accent-color:var(--accent)}
 <div class="row" style="margin-top:8px">
 <button id="loadText">読み込む</button>
 <button id="loadDemo">デモを読み込む</button>
+<button id="downloadMml">MMLをダウンロード</button>
 <label>MMLファイル: <input type="file" id="mmlFile"></label>
+<span id="editorFileName" class="note"></span>
 </div>
+<p class="note">MMLファイルはエディタへドラッグ＆ドロップでも読み込めます。ダウンロードは Shift_JIS（CRLF）で、読み込んだファイル名で保存されます。</p>
 </section>
 
 <section>
@@ -104,6 +108,10 @@ input[type=range]{accent-color:var(--accent)}
 <div id="dropZone">サンプルファイル（.zip のまま可）をここにドラッグ＆ドロップ<br><span style="font-size:12px">（.mml ファイルを落とすと曲として読み込みます）</span></div>
 <label>ファイルから追加: <input type="file" id="sampleFiles" multiple></label>
 <ul class="samples" id="sampleList"></ul>
+<div class="row">
+<button id="downloadBundle">MML＋使用PCMをZIPでダウンロード</button>
+<span class="note">エディタのMMLと、● の付いた使用中サンプルだけを1つのZIPにまとめます。</span>
+</div>
 </section>
 
 <section>
@@ -145,5 +153,5 @@ FM音源コア「ymfm」は Aaron Giles 氏作です（BSD 3-Clause License、<a
 
 <p class="note">このページは静的ホスティング（GitHub Pages 等）で動作します。AudioWorklet のため http(s) での配信が必要です（file:// では動きません）。ローカルで試す場合は、このフォルダで <code>python3 -m http.server 8765</code> を起動し、Chromeで <code>http://127.0.0.1:8765/</code> を開いてください。</p>
 </main>
-<script type="module" src="app.js?v=v10"></script>
+<script type="module" src="app.js?v=v11"></script>
 </body></html>
