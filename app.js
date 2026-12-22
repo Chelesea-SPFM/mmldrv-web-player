@@ -14,11 +14,11 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v9';
-import { compileSong, resolveSamples, workletChannels, workletSamples } from './prepare.js?v=v9';
-import { highlightText } from './editor-highlight.js?v=v9';
-import { mixGainsFor } from './mix-gains.js?v=v9';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v9';
+import { tickToSec } from './compiler.js?v=v10';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile } from './prepare.js?v=v10';
+import { highlightText } from './editor-highlight.js?v=v10';
+import { mixGainsFor } from './mix-gains.js?v=v10';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v10';
 
 const $ = (id) => document.getElementById(id);
 let ctx = null, node = null, gainNode = null;
@@ -332,7 +332,7 @@ function loadMMLText(text, name, source) {
 async function addSampleFiles(fileList) {
   let added = 0;
   for (const f of [...fileList]) {
-    if (/\.zip$/i.test(f.name)) {
+    if (classifyInputFile(f.name) === 'zip') {
       // ZIP archives are unpacked in place (src/zip-extract.js, no
       // external libraries); the .wav/.mpd entries inside register
       // under their BASE name, folder hierarchy ignored, matching
@@ -342,7 +342,7 @@ async function addSampleFiles(fileList) {
         let zipAdded = 0, skipped = 0;
         for (const e of entries) {
           const base = e.name.split(/[\\/]/).pop();
-          if (!/\.(wav|mpd)$/i.test(base)) { skipped++; continue; }
+          if (classifyInputFile(base) !== 'sample') { skipped++; continue; }
           sampleStore.set(base.toLowerCase(), { name: base, data: e.data });
           zipAdded++;
         }
@@ -354,7 +354,7 @@ async function addSampleFiles(fileList) {
       }
       continue;
     }
-    if (!/\.(wav|mpd)$/i.test(f.name)) continue;
+    if (classifyInputFile(f.name) !== 'sample') continue;
     sampleStore.set(f.name.toLowerCase(), { name: f.name, data: await f.arrayBuffer() });
     added++;
   }
@@ -412,13 +412,22 @@ $('loadDemo').addEventListener('click', async () => {
   }
 });
 $('mmlFile').addEventListener('change', async (e) => {
-  const f = e.target.files[0];
-  if (!f) return;
-  const text = new TextDecoder('shift_jis').decode(await f.arrayBuffer());
-  $('mmlText').value = text;
-  renderEditor();
-  loadMMLText(text, f.name, 'file');
+  const files = [...e.target.files];
   e.target.value = '';
+  if (!files.length) return;
+  // No accept= filter (iPad Safari would gray out uppercase .MML /
+  // .ZIP spellings), so sort the selection here instead: sample and
+  // ZIP files go to the sample store, the first remaining file is
+  // loaded as MML text (a compile failure is logged by loadMMLText).
+  const mml = files.find(f => classifyInputFile(f.name) === 'mml');
+  const samples = files.filter(f => classifyInputFile(f.name) !== 'mml');
+  if (mml) {
+    const text = new TextDecoder('shift_jis').decode(await mml.arrayBuffer());
+    $('mmlText').value = text;
+    renderEditor();
+    loadMMLText(text, mml.name, 'file');
+  }
+  if (samples.length) await addSampleFiles(samples);
 });
 $('sampleFiles').addEventListener('change', async (e) => {
   await addSampleFiles(e.target.files);
@@ -442,7 +451,7 @@ dz.addEventListener('drop', async (e) => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v9');
+  await ctx.audioWorklet.addModule('worklet.js?v=v10');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -471,11 +480,11 @@ $('play').addEventListener('click', async () => {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v9')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v10')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v9')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v10')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({

@@ -48,7 +48,26 @@ function lengthToTicks(num, dots, defLen) {
 
 // Expand [ ... ]n loops (with / last-iteration escape) into a flat string.
 // ¥ loop-point characters are preserved for the tokenizer.
-function expandLoops(s) {
+//
+// Genuine loop semantics (mmlparser.cpp + mmldrv.cpp): the parser compiles
+// a loop body ONCE, baking each note/rest length into its token (CMD_TONE
+// carries dTick), and the driver re-executes the same token stream on
+// every pass. A default-length change (`l`) INSIDE the body therefore does
+// NOT retro-act on the body's head when pass 2 starts — the head's lengths
+// stay as compiled under the `l` in effect at the `[`. A purely textual
+// expansion breaks this: copy 2 is re-parsed starting from the end-of-body
+// `l`. PONR M1:7 is the concrete case: the bracket opened by `\[` at line
+// 168 sits under l1 (its head is `rrrrrr` = 6 whole rests), the body sets
+// l8 (lines 193/241), and textual re-expansion shortened pass 2's rests to
+// 6×96=576 instead of 6×768=4608 — the melody repeated 4032 ticks early.
+// To mirror the genuine bake-once semantics, track the default length
+// while scanning and re-emit it at the start of every repetition after
+// the first. (Octave/volume/Q/detune are runtime state in the genuine
+// driver and DO carry across passes; the tokenizer's state threading
+// through the expanded text already reproduces that, so only `l` — the
+// one parse-time-baked state — is restored here.)
+function expandLoops(s, state) {
+  state = state || { len: 4 }; // st.len starts at 4 in parseChannel
   let out = '', i = 0;
   while (i < s.length) {
     if (s[i] === '[') {
@@ -72,13 +91,30 @@ function expandLoops(s) {
       }
       const head = esc >= 0 ? inner.slice(0, esc) : inner;
       const tail = esc >= 0 ? inner.slice(esc + 1) : '';
+      const lenAtOpen = state.len;
       for (let n = 0; n < count; n++) {
-        out += expandLoops(head);
-        if (n < count - 1) out += expandLoops(tail);
+        if (n > 0) {
+          // Repetitions re-enter the body under the default length in
+          // effect at the `[` (genuine: lengths were baked at first parse).
+          out += 'l' + lenAtOpen + ' ';
+          state.len = lenAtOpen;
+        }
+        out += expandLoops(head, state);
+        if (n < count - 1) out += expandLoops(tail, state);
       }
       i = j;
     } else if (s[i] === ']') { i++; }
-    else { out += s[i++]; }
+    else {
+      if (s[i] === 'l') {
+        // Mirror the tokenizer's readNum: spaces/tabs may precede the value.
+        let k = i + 1;
+        while (k < s.length && (s[k] === ' ' || s[k] === '\t')) k++;
+        let num = '';
+        while (k < s.length && /[0-9]/.test(s[k])) num += s[k++];
+        if (num) state.len = parseInt(num, 10);
+      }
+      out += s[i++];
+    }
   }
   return out;
 }

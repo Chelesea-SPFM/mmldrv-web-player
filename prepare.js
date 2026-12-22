@@ -8,9 +8,9 @@
 // data is an ArrayBuffer (browser) or Buffer (Node) holding the raw
 // .wav / .mpd file bytes.
 
-import { compileMML } from './compiler.js?v=v9';
-import { buildSongOps } from './song-builder.js?v=v9';
-import { decodeSampleFile } from './mpd.js?v=v9';
+import { compileMML } from './compiler.js?v=v10';
+import { buildSongOps } from './song-builder.js?v=v10';
+import { decodeSampleFile } from './mpd.js?v=v10';
 
 // Compile + build. Throws on hard failures; soft problems are in
 // song.diagnostics (unsupported-command counts and notes).
@@ -18,6 +18,20 @@ export function compileSong(mmlText) {
   const song = compileMML(mmlText);
   const built = buildSongOps(song);
   return { song, built };
+}
+
+// Classify a user-picked file by extension, case-insensitively
+// (TEST.MML / KICK.WAV / PACK.ZIP behave like their lowercase
+// spellings). Anything that is not a sample or a ZIP is treated as
+// MML text; if it then fails to compile, loadMMLText logs the
+// reason. The file inputs carry no accept= filter because iPad
+// Safari grays out files whose extension spelling is not listed
+// verbatim (e.g. uppercase .MML), so selection must stay
+// unrestricted and classification happens here instead.
+export function classifyInputFile(name) {
+  if (/\.zip$/i.test(name)) return 'zip';
+  if (/\.(wav|mpd)$/i.test(name)) return 'sample';
+  return 'mml';
 }
 
 // The sample files a song references (from its P commands), in
