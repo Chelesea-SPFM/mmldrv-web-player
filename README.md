@@ -21,13 +21,14 @@ SPW を使う曲では、別途サンプルファイル（.wav / .mpd）の追�
 
 ## GitHub Pages での公開手順
 
-このフォルダの中身がそのまま公開用一式です。
+このフォルダの中身がそのまま公開用一式です（フラット版：全ファイルを
+ルートに平置きする構成です）。
 
 1. GitHub で新しいリポジトリを作成する（Public）
-2. このフォルダの**中身すべて**（index.html / src / licenses /
-   demo.mml / README.md）をリポジトリのルートにアップロードする
-   - Web 画面の「Add file → Upload files」からフォルダごと
-     ドラッグ＆ドロップできます（src フォルダの中身も忘れずに）
+2. このフォルダの**中身すべて**をリポジトリのルートにアップロードする
+   - 全ファイルが平置き構成なので、フォルダは作らず、ファイルを
+     そのまま「Add file → Upload files」へドラッグ＆ドロップ
+     してください（アップロード時にフォルダ構造は不要です）
 3. リポジトリの Settings → Pages で、Source を「Deploy from a
    branch」、Branch を `main` / `(root)` に設定して Save
 4. 数分待つと `https://<ユーザー名>.github.io/<リポジトリ名>/`
@@ -38,8 +39,8 @@ SPW を使う曲では、別途サンプルファイル（.wav / .mpd）の追�
 - **http(s) 配信が必須**です。AudioWorklet は secure context
   （https、または localhost）でのみ動作し、`file://` では動きません。
   GitHub Pages は https なので問題ありません
-- **.wasm の MIME タイプ**: `src/engine/fmgen/fmgen.wasm` と
-  `src/engine/ymfm/ymfm.wasm` が `application/wasm` で配信される
+- **.wasm の MIME タイプ**: `fmgen.wasm` と
+  `ymfm.wasm` が `application/wasm` で配信される
   必要があります。GitHub Pages では正しく配信されます。
   他のホスティングを使う場合は MIME 設定をご確認ください
   （WASM が読めない場合は FM コアの選択肢が JS 近似コアに
@@ -62,25 +63,25 @@ Chrome で http://127.0.0.1:8765/ を開いてください。
 ## 構成
 
 - `index.html` — プレイヤー UI（MML エディタ内蔵）
-- `src/mml/compiler.js` — mmldrv2 方言 MML コンパイラ
-- `src/drivers/` — YM2151 / YM2608(FM+SSG) / SPW ドライバ
-- `src/engine/` — AudioWorklet エンジンと FM コアアダプタ
-  - `fmgen/` — fmgen 008（cisc 氏）を自前で WASM 化したもの（既定コア）
-  - `ymfm/` — ymfm（Aaron Giles 氏）を自前で WASM 化したもの
+- `compiler.js` — mmldrv2 方言 MML コンパイラ
+- `ym2151.js` / `ym2608.js` / `spw.js` — YM2151 / YM2608(FM+SSG) / SPW ドライバ
+- `worklet.js` ほか — AudioWorklet エンジンと FM コアアダプタ
+  - `fmgen.js` / `fmgen.wasm` — fmgen 008（cisc 氏）を自前で WASM 化したもの（既定コア）
+  - `ymfm.js` / `ymfm.wasm` — ymfm（Aaron Giles 氏）を自前で WASM 化したもの
   - `fm-core.js` — 自作 JS FM コア（フォールバック用）
 - `demo.mml` — 動作確認用デモ曲（オリジナルフレーズ）
-- `licenses/` — 使用ライブラリのライセンス・クレジット
+- `fmgen-readme.txt` / `fmgen-CREDITS.txt` / `ymfm-LICENSE.txt` — 使用ライブラリのライセンス・クレジット
 
 ## ライセンス / クレジット
 
 - FM コア「fmgen」は cisc 氏作（FM Sound Generator, Copyright (C)
   cisc 1998, 2003）。ソースコードは無改変で使用し、WASM 化の
   wrapper / アダプタのみ本プロジェクトが追加しました。条件の原文は
-  `licenses/fmgen-readme.txt`（配布物 readme の無改変複製）、
-  クレジットと追加点の明示は `licenses/fmgen-CREDITS.txt` を参照
+  `fmgen-readme.txt`（配布物 readme の無改変複製）、
+  クレジットと追加点の明示は `fmgen-CREDITS.txt` を参照
   してください。本プレイヤーは fmgen の条件に従い、無償・非商用で
   公開しています
 - FM コア「ymfm」は Aaron Giles 氏作（BSD 3-Clause License、
-  `licenses/ymfm-LICENSE.txt`）
+  `ymfm-LICENSE.txt`）
 - 本プレイヤー本体（MML コンパイラ／ドライバ／UI）は mmldrv2 の
   MML 仕様を独自に再実装したものです

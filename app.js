@@ -11,7 +11,7 @@
 // GainNode on this side; the worklet protocol is unchanged apart
 // from the additive neutralMix flag.
 
-import { tickToSec } from './mml/compiler.js';
+import { tickToSec } from './compiler.js';
 import { compileSong, resolveSamples, computeLoopTick, workletSamples } from './prepare.js';
 import { highlightText } from './editor-highlight.js';
 
@@ -329,7 +329,7 @@ dz.addEventListener('drop', async (e) => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('src/engine/worklet.js');
+  await ctx.audioWorklet.addModule('worklet.js');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -358,11 +358,11 @@ $('play').addEventListener('click', async () => {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('src/engine/ymfm/ymfm.wasm')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('src/engine/fmgen/fmgen.wasm')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({

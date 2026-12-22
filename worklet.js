@@ -10,7 +10,7 @@ import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js';
 import { mixGainsFor, ssgTrimFor } from './mix-gains.js';
 import { SPWFx } from './spw-fx.js';
 import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js';
-import { QUARTER } from '../mml/compiler.js';
+import { QUARTER } from './compiler.js';
 
 // SPW rule-D tail fade (seconds), per sample class: after key-off the
 // voice plays out the current sample pass, but under a raised-cosine

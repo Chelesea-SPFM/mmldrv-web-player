@@ -48,8 +48,8 @@
 // call, so all vibrato disappeared from the fmgen renders (HYDDRA
 // uses L1 on its main FM parts, VALKEN too).
 import { SSGCore, ENV_PARAM32, ENV_PARAM15 } from './fm-core.js';
-import { midiToKCKF } from '../drivers/ym2151.js';
-import { freqToFnum } from '../drivers/ym2608.js';
+import { midiToKCKF } from './ym2151.js';
+import { freqToFnum } from './ym2608.js';
 
 const VIB_CHUNK = 256;
 const KC_CODE_TO_SEMI = [1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11, 12, 13]; // inverse of driver KC table
@@ -229,7 +229,7 @@ export class FmgenSsgFacade {
 }
 
 export async function loadFmgen(wasmBinary) {
-  const { default: factory } = await import('./fmgen/fmgen.js');
+  const { default: factory } = await import('./fmgen.js');
   const mod = await factory(wasmBinary ? { wasmBinary } : {});
   mod._fn = {
     c2151: mod.cwrap('fm2151_create', 'number', ['number']),

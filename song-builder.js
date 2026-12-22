@@ -1,9 +1,9 @@
 // Builds the merged, tick-sorted op stream for ALL modules of a song.
 // This is the simultaneous-playback unit: YM2151 + YM2608 + SPW ops are
 // interleaved on one timeline and consumed by a single worklet clock.
-import { YM2151Driver, OPM_CLOCK } from '../drivers/ym2151.js';
-import { YM2608Driver } from '../drivers/ym2608.js';
-import { SPWDriver } from '../drivers/spw.js';
+import { YM2151Driver, OPM_CLOCK } from './ym2151.js';
+import { YM2608Driver } from './ym2608.js';
+import { SPWDriver } from './spw.js';
 
 export function buildSongOps(song) {
   const modules = [];

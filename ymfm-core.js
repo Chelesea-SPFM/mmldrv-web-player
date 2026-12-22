@@ -30,8 +30,8 @@
 // third_party/ymfm/LICENSE). Built from the official source by this
 // project with Emscripten (src/wasm/ymfm_wrapper.cpp).
 import { SSGCore } from './fm-core.js';
-import { midiToKCKF } from '../drivers/ym2151.js';
-import { freqToFnum } from '../drivers/ym2608.js';
+import { midiToKCKF } from './ym2151.js';
+import { freqToFnum } from './ym2608.js';
 
 // PITCH LFO (vib sidecar) support, round-2 diagnosis:
 // The MML L1 command (pitch LFO) is a driver-level effect: the JS core
@@ -69,7 +69,7 @@ class VibState {
 }
 
 export async function loadYmfm(wasmBinary) {
-  const { default: factory } = await import('./ymfm/ymfm.js');
+  const { default: factory } = await import('./ymfm.js');
   const mod = await factory(wasmBinary ? { wasmBinary } : {});
   mod._fn = {
     c2151: mod.cwrap('ym2151_create', 'number', ['number']),
