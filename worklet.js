@@ -80,6 +80,10 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     this.cores = new Map(); // module -> {kind, core}
     this.spwFx = new Map(); // module -> SPWFx (EF reverb/echo for SPW modules)
     this.mixGains = null; // module -> amplitude gain (docs/BALANCE.md), null = unity
+    this.userGains = new Map(); // module -> user amplitude multiplier (UI module
+    // volume sliders), applied ON TOP of the staging gain (mixGains / unity).
+    // Set via init (d.moduleGains) and live 'moduleGain' / 'moduleGains'
+    // messages; absent = 1 (no change). See tools/verify-module-gains.mjs.
     this.samples = new Map(); // file(lowercase) -> {ch0, ch1, rate}
     this.voices = [];
     this.loopStartFrame = -1;
@@ -97,8 +101,24 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     frames += (tick - prev) * (60 / (tempo * QUARTER)) * sampleRate;
     return Math.round(frames);
   }
+  // Effective per-module gain: staging (mix-gains.js, or unity under
+  // neutralMix) x user slider multiplier.
+  effGain(mod) {
+    const base = this.mixGains ? (this.mixGains.get(mod) ?? 1) : 1;
+    const user = this.userGains.get(mod);
+    return user === undefined ? base : base * user;
+  }
   onMsg(d) {
     if (d.type === 'init') { this.initAsync(d); return; }
+    if (d.type === 'moduleGain') { // live slider move during playback
+      if (typeof d.module === 'number' && isFinite(d.gain)) this.userGains.set(d.module, d.gain);
+      return;
+    }
+    if (d.type === 'moduleGains') { // bulk set (e.g. slider reset)
+      if (d.gains) for (const [m, g] of Object.entries(d.gains))
+        if (isFinite(g)) this.userGains.set(Number(m), g);
+      return;
+    }
     if (d.type === 'play') {
       if (!this.ready) { this.pendingPlay = true; return; }
       this.opIdx = 0; this.frame = 0; this.voices = [];
@@ -153,6 +173,12 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     }
     this.port.postMessage({ type: 'note', msg: kind === 'fmgen' ? 'FMコア: fmgen (WASM)' : kind === 'ymfm' ? 'FMコア: ymfm (WASM)' : 'FMコア: JS近似' });
     this.mixGains = d.neutralMix ? null : mixGainsFor(d.modules);
+    // User module-volume sliders (linear multipliers, keyed by
+    // module number). Reset on every init so a new song never
+    // inherits stale values beyond what the UI sends.
+    this.userGains.clear();
+    if (d.moduleGains) for (const [m, g] of Object.entries(d.moduleGains))
+      if (isFinite(g)) this.userGains.set(Number(m), g);
     if (this.mixGains) {
       this.port.postMessage({ type: 'note', msg: 'ミックスバランス調整を適用しました (docs/BALANCE.md)' });
     }
@@ -256,7 +282,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
       if (!this.voices.some(v => v.envState === es)) stepPcmEnv(es, false, frames * dt);
     for (let vi = this.voices.length - 1; vi >= 0; vi--) {
       const v = this.voices[vi];
-      const mg = this.mixGains ? (this.mixGains.get(v.module) ?? 1) : 1;
+      const mg = this.effGain(v.module);
       const d0 = v.data.ch0, d1 = v.data.ch1 || v.data.ch0;
       const fx = this.spwFx.get(v.module);
       const fxDry = fx && fx.active(v.ch) ? fx.dry(v.ch) : null;
@@ -313,7 +339,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
         const tL = new Float32Array(segLen), tR = new Float32Array(segLen);
         for (const [mod, { core }] of this.cores) {
           if (!core) continue;
-          const g = this.mixGains ? (this.mixGains.get(mod) ?? 1) : 1;
+          const g = this.effGain(mod);
           if (g === 1) { core.render(tL, tR, segLen); continue; }
           const cL = new Float32Array(segLen), cR = new Float32Array(segLen);
           core.render(cL, cR, segLen);

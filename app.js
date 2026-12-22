@@ -9,16 +9,77 @@
 // Compilation / sample resolution live in src/prepare.js (shared with
 // the headless verification tools). Master volume is a plain
 // GainNode on this side; the worklet protocol is unchanged apart
-// from the additive neutralMix flag.
+// from the additive neutralMix flag and the per-module user volume
+// sliders (init field moduleGains + live 'moduleGain' messages,
+// applied in the worklet on top of whichever staging is in effect).
 
 import { tickToSec } from './compiler.js';
 import { compileSong, resolveSamples, computeLoopTick, workletSamples } from './prepare.js';
 import { highlightText } from './editor-highlight.js';
+import { mixGainsFor } from './mix-gains.js';
 
 const $ = (id) => document.getElementById(id);
 let ctx = null, node = null, gainNode = null;
 let current = null; // { name, source, song, built, sampleData, missing, status, loopTick, totalSec }
 const sampleStore = new Map(); // lowercase name -> { name, data: ArrayBuffer }
+
+// ---------- per-module volume sliders ----------
+// userGainDb: module number -> user offset in dB (default 0). The
+// offset multiplies ON TOP of the staging that applies to the load
+// mode (preset = fitted mix-gains.js values, user MML = unity), so
+// the defaults reproduce the previous behaviour exactly; the sliders
+// only exist so the user can rebalance e.g. SPW against the FM
+// modules for songs loaded as user MML (whose approved balance, if
+// any, is not applied). Values persist per module number across song
+// loads within the session.
+const userGainDb = {};
+const dbToLin = (dbv) => Math.pow(10, dbv / 20);
+const fmtDb = (dbv) => (dbv > 0 ? '+' : dbv < 0 ? '' : '±') + dbv.toFixed(1) + ' dB';
+function userGainsForInit() {
+  const out = {};
+  if (!current) return out;
+  for (const m of current.built.modules) {
+    const v = userGainDb[m.module] || 0;
+    if (v !== 0) out[m.module] = dbToLin(v);
+  }
+  return out;
+}
+function postModuleGain(mod) {
+  if (node) node.port.postMessage({ type: 'moduleGain', module: mod, gain: dbToLin(userGainDb[mod] || 0) });
+}
+function renderModuleGains() {
+  const box = $('moduleGains');
+  if (!current) {
+    box.innerHTML = '<span class="note">曲を読み込むとモジュールごとに調整できます</span>';
+    return;
+  }
+  // Base staging actually in effect for this load (display only).
+  const staging = current.source === 'preset' ? mixGainsFor(current.built.modules) : null;
+  box.innerHTML = '';
+  for (const m of current.built.modules) {
+    const base = staging ? (staging.get(m.module) ?? 1) : 1;
+    const row = document.createElement('div');
+    row.className = 'mgain';
+    row.innerHTML =
+      `<span class="mgain-name">M${m.module} ${m.chip}</span>` +
+      `<input type="range" min="-24" max="24" step="0.5" value="${userGainDb[m.module] || 0}">` +
+      `<span class="mgain-val">${fmtDb(userGainDb[m.module] || 0)}</span>` +
+      `<span class="mgain-base note">基準 ${current.source === 'preset' ? fmtDb(20 * Math.log10(base)) : '等倍'}</span>`;
+    const slider = row.querySelector('input');
+    const val = row.querySelector('.mgain-val');
+    slider.addEventListener('input', () => {
+      userGainDb[m.module] = parseFloat(slider.value);
+      val.textContent = fmtDb(userGainDb[m.module]);
+      postModuleGain(m.module); // live: reaches the worklet mixer immediately
+    });
+    box.appendChild(row);
+  }
+}
+$('resetGains').addEventListener('click', () => {
+  for (const k of Object.keys(userGainDb)) delete userGainDb[k];
+  renderModuleGains();
+  if (node && current) for (const m of current.built.modules) postModuleGain(m.module);
+});
 
 function log(msg) { $('log').textContent += msg + '\n'; $('log').scrollTop = 1e9; }
 function fmtSec(sec) {
@@ -158,6 +219,7 @@ function renderInfo() {
     diag.innerHTML = '';
     $('sampleList').innerHTML = '';
     $('play').disabled = true;
+    renderModuleGains();
     return;
   }
   const { song, built } = current;
@@ -190,6 +252,7 @@ function renderInfo() {
   $('play').disabled = false;
   $('pos').textContent = `0:00.0 / ${fmtSec(tickToSec(song, built.totalTicks))}（tick 0 / ${built.totalTicks}）`;
   $('progFill').style.width = '0%';
+  renderModuleGains();
 }
 
 function refreshSamples() {
@@ -375,6 +438,7 @@ $('play').addEventListener('click', async () => {
     fmgenWasmBinary: ensureNode.fmgenWasmBinary || undefined,
     fmCore: ($('fmcore') && $('fmcore').value) || 'fmgen',
     neutralMix: current.source !== 'preset',
+    moduleGains: userGainsForInit(),
   });
   node.port.postMessage({ type: 'play' });
   $('status').textContent = '再生中…';

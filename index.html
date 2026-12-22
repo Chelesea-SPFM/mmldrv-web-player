@@ -61,6 +61,11 @@ ul.samples li{padding:2px 0}
 .row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
 label.vol{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--sub)}
 input[type=range]{accent-color:var(--accent)}
+.mgain{display:flex;align-items:center;gap:10px;margin:5px 0;font-size:14px;flex-wrap:wrap}
+.mgain-name{flex:0 0 104px;font-family:ui-monospace,monospace}
+.mgain input[type=range]{flex:1 1 140px;max-width:300px}
+.mgain-val{flex:0 0 76px;font-family:ui-monospace,monospace}
+#resetGains{font-size:13px;padding:6px 14px}
 </style></head><body><main>
 <h1>🎵 WEB版MMLDRV</h1>
 <p class="note">mmldrv2 のMMLをブラウザだけで再生するプレイヤーです。YM2151 / YM2608 / SPW(SPPCM) の複数モジュールを同時再生します（FMコアは純正相当の fmgen WASM が既定）。MMLを貼り付けてエディタで編集し、そのまま再生できます。まずは「デモを読み込む」で試せます。</p>
@@ -122,6 +127,11 @@ input[type=range]{accent-color:var(--accent)}
 <option value="ymfm">ymfm</option>
 <option value="js">JS近似コア</option>
 </select></label>
+</div>
+<div style="margin-top:12px">
+<div class="note" style="margin-bottom:4px">モジュール別ボリューム（基準バランスからの調整量です。プリセット曲は検証済みバランス、貼り付け／ファイルのMMLは等倍が基準。再生中の変更も即反映されます。上げすぎると音が割れることがあります）</div>
+<div id="moduleGains"><span class="note">曲を読み込むとモジュールごとに調整できます</span></div>
+<button id="resetGains">バランスをリセット</button>
 </div>
 <pre id="log"></pre>
 </section>
