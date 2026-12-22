@@ -50,6 +50,14 @@
 import { SSGCore, ENV_PARAM32, ENV_PARAM15 } from './fm-core.js';
 import { midiToKCKF } from './ym2151.js';
 import { freqToFnum } from './ym2608.js';
+// The Emscripten glue is pulled in by STATIC import: AudioWorklet-
+// GlobalScope forbids import() (dynamic import), which the previous
+// loadFmgen() relied on -- in a real browser both WASM cores failed
+// to load inside the worklet and playback silently fell back to the
+// JS approximation core (2026-12-22, found by live-site testing;
+// the Node verification harness cannot detect this because import()
+// and fetch() exist there).
+import fmgenFactory from './fmgen.js';
 
 const VIB_CHUNK = 256;
 const KC_CODE_TO_SEMI = [1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11, 12, 13]; // inverse of driver KC table
@@ -228,9 +236,33 @@ export class FmgenSsgFacade {
   }
 }
 
+// WASM instantiation for the worklet (2026-12-22 fix): the worklet
+// scope has no fetch/XMLHttpRequest either, and this glue build
+// ignores Module.wasmBinary entirely (it always calls
+// instantiateAsync(void 0, file), i.e. it would fetch the .wasm).
+// The only fetch-free path is the glue's instantiateWasm hook: the
+// WASM bytes are fetched on the MAIN thread (src/app.js) and reach
+// the worklet inside the init message (worklet.js passes
+// d.fmgenWasmBinary here). Instantiation failures reject loadFmgen
+// via the race below so the worklet's fallback chain still works.
+// Without bytes (offline Node tools) the glue's own loader runs
+// exactly as before.
+function glueArgs(wasmBinary, fail) {
+  if (!wasmBinary) return {};
+  return {
+    instantiateWasm(imports, successCallback) {
+      WebAssembly.instantiate(wasmBinary, imports).then(
+        ({ instance, module }) => successCallback(instance, module),
+        (e) => fail(e));
+      return {}; // asynchronous instantiation
+    },
+  };
+}
+
 export async function loadFmgen(wasmBinary) {
-  const { default: factory } = await import('./fmgen.js');
-  const mod = await factory(wasmBinary ? { wasmBinary } : {});
+  let fail;
+  const failed = new Promise((_, rej) => { fail = rej; });
+  const mod = await Promise.race([fmgenFactory(glueArgs(wasmBinary, fail)), failed]);
   mod._fn = {
     c2151: mod.cwrap('fm2151_create', 'number', ['number']),
     d2151: mod.cwrap('fm2151_destroy', null, ['number']),

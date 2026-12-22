@@ -116,6 +116,12 @@ class MMLDrvEngine extends AudioWorkletProcessor {
   async initAsync(d) {
     // FM core selection (d.fmCore): 'fmgen' (default) / 'ymfm' / 'js'.
     // WASM cores fall back fmgen -> ymfm -> JS approximation.
+    // The WASM bytes MUST arrive in this init message
+    // (d.fmgenWasmBinary / d.wasmBinary, fetched on the main thread
+    // by app.js): AudioWorkletGlobalScope forbids import() and has
+    // no fetch/XMLHttpRequest, so the cores cannot load anything by
+    // themselves here (2026-12-22 live-browser bug; see
+    // fmgen-core.js / ymfm-core.js glueArgs).
     let kind = 'js', ymfmMod = null, fmgenMod = null;
     if (d.fmCore !== 'js') {
       if (d.fmCore !== 'ymfm') {
