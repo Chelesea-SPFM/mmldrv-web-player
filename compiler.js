@@ -1,0 +1,661 @@
+// mmldrv2 MML compiler (Phase 1-2, first iteration)
+// Compiles mmldrv2-dialect MML text into per-channel note/event streams.
+// Tick system: whole note = 768 ticks, quarter = 192 ticks (per manual).
+// Supported (prioritized by what VALKEN/HYDDRA actually use):
+//   |"title, |M module defs, |G group defs, |V/|v volume-range swap
+//   (applied), |>/|< flags (recorded), mv module volume (applied),
+//   @tone defs (OPN/OPM 2 + 4x11 numeric format), !macro defs (recursive,
+//   point-of-use semantics: channel lines are macro-expanded with the
+//   definitions in effect at their file position, so a redefinition only
+//   affects later lines), P PCM loads, import (recorded, unresolved),
+//   channel lines M<mod>:<chs> / G<grp>:, notes/rests with lengths
+//   (divisor, %ticks, and bare >=100 = ticks, dots, ^ extensions),
+//   & ties, [ ]n loops with / escape, \ (U+00A5) loop point,
+//   t l o < > v V (+/-) q Q @ @P p D(detune) E(env) L(LFO) N F J
+//   {portamento}, w/P on SSG channels (as reg events), y raw register writes.
+// Unsupported commands are counted in diagnostics, never fatal.
+// Source lines are tracked throughout: hard errors carry err.line
+// (1-based), and soft problems are reported in diagnostics.lineIssues
+// as {line, message} for the editor UI (see PLAN.md, editor section).
+
+export const WHOLE = 768;
+export const QUARTER = 192;
+
+// mmldrv2 source truth (third_party/mmldrv2src, chipdrv/mmldrv.cpp):
+// the player's VOLUME15 command converts v (0..15) to the internal
+// 0..127 volume through this exact table; non-FM channels instead use
+// trunc(v*127/15), and the direct V command sets the 0..127 value
+// itself. Drivers consume ev.vol127 (this integer) so the chip-side
+// volume maths matches the original driver bit for bit.
+export const VOL_TBL = [0, 89, 93, 95, 98, 101, 103, 106, 109, 110, 114, 117, 119, 122, 125, 127];
+
+const SEMI = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
+
+function lengthToTicks(num, dots, defLen) {
+  let base;
+  if (num === null || num === undefined) base = WHOLE / defLen;
+  else if (num <= 0) base = WHOLE / defLen;
+  else base = WHOLE / num; // genuine getLength (mmlparser.cpp): a bare number
+  // is ALWAYS a divisor (dTick = m_iToneLen / iLen); direct ticks need '%'.
+  // The former "num >= 100 = ticks" rule was WRONG: it made HYDDRA's header
+  // rests r192/r384/r128 add 188/382/122 phantom ticks per channel, shifting
+  // e.g. the M3:2 snare +0.397 s late vs the genuine driver / YouTube
+  // (measured 2026-12-22, see docs/SPW_AUDIT.md). VALKEN uses no such tokens.
+  let mult = 1, add = 0.5;
+  for (let i = 0; i < dots; i++) { mult += add; add /= 2; }
+  return base * mult;
+}
+
+// Expand [ ... ]n loops (with / last-iteration escape) into a flat string.
+// ¥ loop-point characters are preserved for the tokenizer.
+function expandLoops(s) {
+  let out = '', i = 0;
+  while (i < s.length) {
+    if (s[i] === '[') {
+      let depth = 1, j = i + 1;
+      while (j < s.length && depth > 0) {
+        if (s[j] === '[') depth++;
+        else if (s[j] === ']') depth--;
+        j++;
+      }
+      const inner = s.slice(i + 1, j - 1);
+      let num = '';
+      while (j < s.length && (s[j] === ' ' || s[j] === '\t')) j++; // "] 54" form occurs in real songs
+      while (j < s.length && /[0-9]/.test(s[j])) num += s[j++];
+      const count = num ? parseInt(num, 10) : 2;
+      // split inner at top-level '/'
+      let esc = -1, d = 0;
+      for (let k = 0; k < inner.length; k++) {
+        if (inner[k] === '[') d++;
+        else if (inner[k] === ']') d--;
+        else if (inner[k] === '/' && d === 0) { esc = k; break; }
+      }
+      const head = esc >= 0 ? inner.slice(0, esc) : inner;
+      const tail = esc >= 0 ? inner.slice(esc + 1) : '';
+      for (let n = 0; n < count; n++) {
+        out += expandLoops(head);
+        if (n < count - 1) out += expandLoops(tail);
+      }
+      i = j;
+    } else if (s[i] === ']') { i++; }
+    else { out += s[i++]; }
+  }
+  return out;
+}
+
+export function compileMML(text) {
+  const song = {
+    title: '', modules: {}, tones: {}, macros: {}, pcm: {},
+    groups: {}, tempoMap: [[0, 120]], channels: [],
+    diagnostics: { unsupported: {}, notes: [], lineIssues: [] },
+  };
+  const diag = (k) => { song.diagnostics.unsupported[k] = (song.diagnostics.unsupported[k] || 0) + 1; };
+
+  const chanData = new Map(); // "mod:ch" -> {module, ch, parts: [{text, line}]}
+  const groupRefs = []; // G-line references, resolved after the parse (groups may be defined later in the file)
+  let pendingTone = null; // {num, rows: []}
+  const flags = { volSwap: false, octSwap: false };
+
+  const flushTone = () => {
+    if (!pendingTone) return;
+    const rows = pendingTone.rows;
+    if (rows.length >= 5 && rows[0].length === 2 && rows.slice(1).every(r => r.length >= 11)) {
+      song.tones[pendingTone.num] = {
+        al: rows[0][0], fb: rows[0][1],
+        ops: rows.slice(1, 5).map(r => r.slice(0, 11)), // AR DR SR RR SL TL KS ML DT1 DT2 AMS
+      };
+    } else {
+      song.diagnostics.notes.push(`tone @${pendingTone.num}: unexpected format (${rows.length} numeric lines)`);
+      song.diagnostics.lineIssues.push({ line: pendingTone.line ?? null, message: `音色 @${pendingTone.num} の定義形式が不正です（数値行 ${rows.length} 行）` });
+    }
+    pendingTone = null;
+  };
+
+  // Point-of-use macro expansion: a channel line is expanded with the
+  // macro table as it stands at that line's file position. VALKEN
+  // defines !104 twice (intro block and [A] block) with different
+  // bodies and uses each after its own definition; the previous
+  // compile-everything-at-the-end pass applied the LAST definition to
+  // every use, which played the [A] body in the intro bar and, because
+  // that body nets +2 octaves, left the bass two octaves high from
+  // tick 5760 to the end of the song (bass desync investigation,
+  // 2026-12-21). Neither test song references a macro before its
+  // definition, so expanding at use time is safe here; any leftover
+  // !n refs (forward references) still fall back to the final table
+  // in compileChannel.
+  const expandMacrosAtUse = (str, depth = 0) => {
+    if (depth > 16) return str;
+    return str.replace(/!(\d+)/g, (whole, num) => {
+      if (song.macros[num] === undefined) { diag('macro:undefined!' + num); return ''; }
+      return expandMacrosAtUse(song.macros[num], depth + 1);
+    });
+  };
+
+  // Line numbers are tracked so that (a) any hard error thrown while
+  // handling a line carries its 1-based source line (err.line), in the
+  // spirit of the genuine parser's getParseErrorLine(), and (b) soft
+  // problems (unparsed lines, bad tone defs, undefined modules/groups)
+  // land in diagnostics.lineIssues with their line numbers for the
+  // editor UI. Neither changes what is compiled.
+  let curLine = 0;
+  try {
+  for (const rawLine of text.split(/\r?\n/)) {
+    curLine++;
+    let line = rawLine;
+    // strip // comments (whole-line or trailing); single '/' is the loop escape, keep it
+    const ci = line.indexOf('//');
+    if (ci >= 0) line = line.slice(0, ci);
+    const s = line.trim();
+    if (!s) { flushTone(); continue; }
+    if (s.startsWith("'")) continue; // ' comment line (also tone-def header comments)
+
+    let m;
+    if ((m = s.match(/^\|"(.*)"\s*$/))) { song.title = m[1]; continue; }
+    if ((m = s.match(/^\|M(\d+)\s+(\S+)\s*$/))) { song.modules[+m[1]] = m[2].toUpperCase(); continue; }
+    if ((m = s.match(/^\|G(\d+)\s+(.*)$/))) {
+      const targets = [];
+      for (const gm of m[2].matchAll(/M(\d+):([\d,]+)/g))
+        for (const ch of gm[2].split(',')) targets.push({ module: +gm[1], ch: +ch });
+      song.groups[+m[1]] = targets; continue;
+    }
+    if (s === '|V') { flags.volSwap = true; continue; }
+    if (s === '|v') { flags.volSwap = false; continue; }
+    if (s.startsWith('|')) { diag('pipe:' + s.slice(0, 4)); continue; }
+
+    if ((m = s.match(/^@(\d+)\s*$/))) { flushTone(); pendingTone = { num: +m[1], rows: [], line: curLine }; continue; }
+    if (pendingTone && /^[\d\s]+$/.test(s)) {
+      pendingTone.rows.push(s.split(/\s+/).map(Number));
+      continue;
+    }
+    flushTone();
+
+    if ((m = s.match(/^!(\d+)\s*(.*)$/))) { song.macros[m[1]] = m[2] || ''; continue; } // redefinition replaces the body for SUBSEQUENT lines (point-of-use)
+    if ((m = s.match(/^P(\d+),(\d+),([^,]*),([^,]*),(.+)$/))) {
+      const mod = +m[1], num = +m[2];
+      let baseMidi = 60; // default o4c
+      const b = m[3].trim();
+      const bm = b.match(/^o(\d+)([a-g])([+-]?)$/i);
+      if (bm) baseMidi = (+bm[1] + 1) * 12 + SEMI[bm[2].toLowerCase()] + (bm[3] === '+' ? 1 : bm[3] === '-' ? -1 : 0);
+      else if (/^\d+$/.test(b)) baseMidi = parseInt(b, 10) / 64 + 24; // spec formula
+      const file = m[5].trim().replace(/[¥\\]/g, '/').split('/').pop();
+      (song.pcm[mod] ||= {})[num] = { baseMidi, file };
+      continue;
+    }
+    if (/^import\s+/i.test(s)) { song.diagnostics.notes.push('import not resolved: ' + s); continue; }
+
+    if ((m = s.match(/^([MG])(\d+):([\d,]+)\s*(.*)$/))) {
+      const body = expandMacrosAtUse(m[4] || ''); // point-of-use macro semantics (see above)
+      let targets = [];
+      if (m[1] === 'M') targets = m[3].split(',').map(ch => ({ module: +m[2], ch: +ch }));
+      else {
+        if (!song.groups[+m[2]]) groupRefs.push({ grp: +m[2], line: curLine });
+        targets = (song.groups[+m[2]] || []).map(t => ({ ...t }));
+      }
+      for (const t of targets) {
+        const key = t.module + ':' + t.ch;
+        if (!chanData.has(key)) chanData.set(key, { module: t.module, ch: t.ch, parts: [] });
+        chanData.get(key).parts.push({ text: body, line: curLine });
+      }
+      continue;
+    }
+    song.diagnostics.notes.push('unparsed line: ' + s.slice(0, 60));
+    song.diagnostics.lineIssues.push({ line: curLine, message: '解釈できない行です: ' + s.slice(0, 60) });
+  }
+  } catch (e) {
+    if (e && typeof e === 'object' && e.line === undefined) e.line = curLine;
+    throw e;
+  }
+  flushTone();
+  song.flags = flags;
+
+  // ---- per-channel tokenize ----
+  const tempoAt = new Map();
+  for (const r of groupRefs)
+    if (!song.groups[r.grp])
+      song.diagnostics.lineIssues.push({ line: r.line, message: `グループ G${r.grp} が |G で定義されていません` });
+  for (const ch of chanData.values()) {
+    const chip = song.modules[ch.module] || 'UNKNOWN';
+    ch.firstLine = ch.parts.length ? ch.parts[0].line : null;
+    if (!(ch.module in song.modules))
+      song.diagnostics.lineIssues.push({ line: ch.firstLine, message: `モジュール M${ch.module} が |M で定義されていません（このチャンネルは鳴りません）` });
+    let evs;
+    try {
+      evs = compileChannel(ch.parts.map(p => p.text).join(''), song, diag); // channel stream is continuous across lines (ties can cross line breaks)
+    } catch (e) {
+      // Token-level errors cannot be attributed to an exact line (the
+      // stream is macro/loop-expanded), so use the channel's first
+      // source line as the best available position.
+      if (e && typeof e === 'object' && e.line === undefined) e.line = ch.firstLine;
+      throw e;
+    }
+    for (const e of evs) if (e.type === 'tempo') tempoAt.set(e.tick, e.tempo);
+    ch.chip = chip;
+    ch.events = evs.filter(e => e.type !== 'tempo');
+    ch.totalTicks = evs.endTick ?? evs.reduce((mx, e) => Math.max(mx, e.tick + (e.dur || 0)), 0);
+    ch.loopTick = evs.loopTick ?? null;
+    song.channels.push(ch);
+  }
+  if (tempoAt.size) {
+    song.tempoMap = [...tempoAt.entries()].sort((a, b) => a[0] - b[0]).map(([tick, tempo]) => [tick, tempo]);
+    if (song.tempoMap[0][0] !== 0) song.tempoMap.unshift([0, song.tempoMap[0][1]]);
+  }
+  // mv (module volume, mmldrv2.txt): an mv event recorded in any channel
+  // of a module applies to the WHOLE module from its tick onward. Apply
+  // it here, once every channel is compiled, as a multiplier
+  // (value/127, 127 = unity -- documented assumption; the manual gives
+  // the range and the module-wide scope but no curve) on the note vols
+  // of that module. Previously "mv100" was misparsed as the channel-mask
+  // command followed by a stray "v100", corrupting the channel volume
+  // (FM VOL audit, 2026-12-21). Neither test song uses mv.
+  {
+    const mvByModule = new Map();
+    for (const ch of song.channels)
+      for (const e of ch.events)
+        if (e.type === 'moduleVol') {
+          if (!mvByModule.has(ch.module)) mvByModule.set(ch.module, []);
+          mvByModule.get(ch.module).push(e);
+        }
+    for (const [mod, evs] of mvByModule) {
+      evs.sort((a, b) => a.tick - b.tick);
+      song.diagnostics.notes.push(`module ${mod}: mv applied (${evs.length} event(s))`);
+      for (const ch of song.channels) {
+        if (ch.module !== mod) continue;
+        for (const e of ch.events) {
+          if (e.type !== 'note') continue;
+          let f = 1;
+          for (const mvEv of evs) { if (mvEv.tick <= e.tick) f = mvEv.value / 127; else break; }
+          e.vol *= f;
+          if (e.vol127 !== undefined) e.vol127 = Math.round(e.vol127 * f);
+        }
+      }
+    }
+  }
+  song.totalTicks = song.channels.reduce((mx, c) => Math.max(mx, c.totalTicks), 0);
+  song.channels.sort((a, b) => a.module - b.module || a.ch - b.ch);
+  song.diagnostics.lineIssues.sort((a, b) => (a.line ?? 1e9) - (b.line ?? 1e9));
+  return song;
+}
+
+function compileChannel(src, song, diag) {
+  const events = [];
+  const st = {
+    tick: 0, oct: 4, len: 4, vol: 12, volScale: 15, q: 8, qTick: null,
+    tone: null, detune: 0, transpose: 0, pan: 3, panLR: null,
+    env: null, lfo: null, ef: null, loopTick: null, ended: false,
+    // Player-side volume state (mmldrv.cpp): iVolume is the 0..127
+    // value every chip driver consumes; iVol15 is the 0..15 step the
+    // VOLUME15 command indexes VOL_TBL with. The player starts at
+    // iVolume 127 (SoundModule init); both test songs set v before
+    // their first note, so the initial values never reach a note.
+    iVol15: 15, iVolume: 127,
+  };
+  let s = expandLoops(src);
+
+  // macro expansion (textual, recursive)
+  const expandMacros = (str, depth) => {
+    if (depth > 16) return str;
+    return str.replace(/!(\d+)/g, (whole, num) => {
+      if (song.macros[num] === undefined) { diag('macro:undefined!' + num); return ''; }
+      return expandMacros(song.macros[num], depth + 1);
+    });
+  };
+  s = expandMacros(s, 0);
+  // macros may contain [ ] loops of their own
+  s = expandLoops(s);
+
+  let i = 0;
+  const readNum = (signed = false) => {
+    let j = i, out = '';
+    if (signed && (s[j] === '+' || s[j] === '-')) out += s[j++];
+    while (j < s.length && /[0-9]/.test(s[j])) out += s[j++];
+    if (out === '' || out === '+' || out === '-') return null;
+    i = j; return parseInt(out, 10);
+  };
+  const readParams = () => { // comma-separated signed numbers; leading comma allowed (L1,300,...)
+    const params = [];
+    if (s[i] === ',') i++;
+    for (;;) {
+      const n = readNum(true);
+      if (n === null) break;
+      params.push(n);
+      if (s[i] === ',') { i++; continue; }
+      break;
+    }
+    return params;
+  };
+  const skipParams = () => { readParams(); };
+
+  const noteDuration = (first) => {
+    // at i: optional length number, dots, then ^len extensions
+    let total = 0;
+    let num = readNum(false);
+    let dots = 0; while (s[i] === '.') { dots++; i++; }
+    total += lengthToTicks(num, dots, st.len);
+    while (s[i] === '^') {
+      i++;
+      num = readNum(false); dots = 0;
+      while (s[i] === '.') { dots++; i++; }
+      total += lengthToTicks(num, dots, st.len);
+    }
+    return total;
+  };
+
+  // Gate time per the original player (mmldrv.cpp MmlDrv::tick): in
+  // Q mode the gate is (len/8)*Q with the INTEGER division by 8 done
+  // FIRST (so an l16 note at q6 gates 36 ticks, not 48*6/8=36 -- same
+  // here, but an l32 at q6 gates 18, not 24*6/8=18; the difference
+  // bites at lengths not divisible by 8, e.g. dotted or % lengths);
+  // in QTICK mode (Q command) the gate is len-qTick, floored at 1.
+  const gateOf = (durTicks) => {
+    if (st.qTick !== null) return durTicks > st.qTick ? durTicks - st.qTick : 1;
+    return Math.floor(durTicks / 8) * Math.min(8, Math.max(0, st.q));
+  };
+
+  const emitNote = (midiFloat, durTicks, opts = {}) => {
+    const gate = gateOf(durTicks);
+    events.push({
+      type: 'note', tick: st.tick, dur: durTicks, gate,
+      midi: midiFloat, tone: st.tone, vol: st.vol / st.volScale,
+      vol127: st.iVolume,
+      vStep: st.volScale === 15 ? st.iVol15 : null, // v-command step (null when a direct V value is in effect); SSG/SPW use the non-FM conversion of this
+      pan: st.pan, panLR: st.panLR ? [...st.panLR] : null,
+      detune: st.detune, env: st.env ? [...st.env] : null,
+      lfo: st.lfo ? { ...st.lfo } : null,
+      glideFrom: opts.glideFrom ?? null,
+      glideTicks: opts.glideTicks ?? null,
+      glideDelayTicks: opts.glideDelayTicks ?? null,
+    });
+  };
+
+  let pendingTie = null; // {midi, dur, gate...} accumulated by &
+  const flushTie = () => { if (pendingTie) { events.push(pendingTie); pendingTie = null; } };
+
+  while (i < s.length && !st.ended) {
+    const c = s[i];
+    if (/\s/.test(c)) { i++; continue; }
+    if (c === '¥' || c === '\\') { st.loopTick = st.tick; i++; continue; }
+    if (c === '/') { i++; continue; } // stray escape outside loop (already handled in expansion)
+    if (c === '[' || c === ']' || c === ':') { i++; continue; } // ':' = chord separator (MIDI-only in this dialect; notes here are single)
+
+    if ('abcdefg'.includes(c) || c === 'r') {
+      i++;
+      let acc = 0;
+      if (s[i] === '+' || s[i] === '#') { acc = 1; i++; } else if (s[i] === '-') { acc = -1; i++; }
+      let pct = null;
+      if (s[i] === '%') { i++; pct = readNum(false); }
+      let dur;
+      if (pct !== null) { while (s[i] === '.') i++; dur = pct; } // source getLength: dots after a % length are ignored (not dotted)
+      else dur = noteDuration();
+      const isRest = c === 'r';
+      const tied = s[i] === '&';
+      if (!isRest) {
+        const midi = (st.oct + 1) * 12 + SEMI[c] + acc + st.transpose;
+        if (pendingTie && pendingTie.midi === midi) {
+          // Tie rule of the original player (mmldrv.cpp): every tied
+          // segment except the last is sent as TONE_REP (gate =
+          // infinite, i.e. it sounds for its FULL length); only the
+          // final segment carries a gate, computed from its own
+          // length. The merged gate is therefore
+          //   sum(previous segment lengths) + gateOf(last segment)
+          // NOT the sum of per-segment gates (at q<8 the old sum
+          // shortened tied notes: q6 48+48 gave 72 instead of 84).
+          pendingTie.gate = pendingTie.dur + gateOf(dur);
+          pendingTie.dur += dur;
+          if (!tied) flushTie();
+        } else {
+          flushTie();
+          emitNote(midi, dur);
+          const ev = events[events.length - 1];
+          if (tied) { events.pop(); pendingTie = ev; }
+        }
+      } else {
+        flushTie();
+      }
+      if (tied) i++; // consume '&'
+      st.tick += dur;
+      continue;
+    }
+
+    if (c === '{') { // portamento {o4c4 o5c}
+      const j = s.indexOf('}', i);
+      if (j < 0) { i++; continue; }
+      const inner = s.slice(i + 1, j);
+      i = j + 1;
+      // parse inner notes with a mini state machine
+      const saved = { oct: st.oct, len: st.len };
+      let notes = [], k = 0, curOct = st.oct;
+      while (k < inner.length) {
+        const cc = inner[k];
+        if (cc === 'o') { k++; let n = ''; while (k < inner.length && /[0-9]/.test(inner[k])) n += inner[k++]; curOct = +n; continue; }
+        if (cc === '>') { curOct++; k++; continue; }
+        if (cc === '<') { curOct--; k++; continue; }
+        if ('abcdefg'.includes(cc)) {
+          k++; let acc = 0;
+          if (inner[k] === '+' || inner[k] === '#') { acc = 1; k++; } else if (inner[k] === '-') { acc = -1; k++; }
+          let num = ''; while (k < inner.length && /[0-9]/.test(inner[k])) num += inner[k++];
+          let dots = 0; while (inner[k] === '.') { dots++; k++; }
+          let dur = lengthToTicks(num ? +num : null, dots, saved.len);
+          if (inner[k] === '&') { k++; let n2 = ''; while (k < inner.length && /[0-9]/.test(inner[k])) n2 += inner[k++]; dur += lengthToTicks(n2 ? +n2 : null, 0, saved.len); }
+          notes.push({ midi: (curOct + 1) * 12 + SEMI[cc] + acc + st.transpose, dur });
+          continue;
+        }
+        k++;
+      }
+      // PERSIST (original driver + fmgenmodule behaviour): octave
+      // changes made inside { } stay in the channel state after the
+      // brace closes, so the idiom {g4<g}> nets to zero (the '<' inside
+      // and the '>' outside cancel). Previously curOct was discarded
+      // here while the outside '>' still counted, accumulating +1
+      // octave per idiom (HYDDRA bass +48 semitones, lead +108;
+      // docs/HYDDRA_COMPARE.md section 2). Verified against the
+      // independent parser tools/indep_parse.py (persist mode).
+      st.oct = curOct;
+      if (notes.length) {
+        // The { } group's total duration is the START note's length
+        // ONLY (including its in-brace & extensions). The manual's
+        // syntax {[octave][start pitch][length][octave][end pitch]}
+        // gives the end pitch NO length of its own: the transition
+        // spans the start length, and the target pitch is then held
+        // by the note that follows the brace (usually tied in with &,
+        // e.g. {g16b}&b16 = 48 + 48 = 96 ticks, NOT 48 + default96 +
+        // 48 = 192). The previous code summed every in-brace note
+        // with the target priced at the default length, over-counting
+        // every glide group by one default length (96 ticks at l8):
+        // VALKEN section-boundary arithmetic across all channels
+        // (tempo-marker measurement, 2026-12-21) showed the bass
+        // +384 ticks late at [A] (4 glide groups in the intro macros),
+        // +576 at [C] (2 more in [B]'s !124), and the melody +192 at
+        // [B], while glide-free channels agreed exactly on
+        // 6144 / 16128 / 22272. The pitch transition still spans the
+        // start note's length (glideTicks = notes[0].dur), as verified
+        // against the reference recording (bass {g16b}&b16 reaches the
+        // target in ~48 ticks; melody {f4>f}&f4&f8 in ~192).
+        const total = notes[0].dur;
+        // Tie-in (X&{...}): in the original driver the tied-in note
+        // is TONE_REP -- it SOUNDS at the group's start pitch for
+        // its full length (gate infinite, no key-off), and the
+        // group (TONE_POL / TONE_POL_REP) then slides WITHOUT
+        // re-keying. When the tied-in note's pitch equals the
+        // group's start pitch (the only form used in the test
+        // songs), merge it into the glide event as a pre-slide
+        // hold (glideDelayTicks): one event, tick = the tied
+        // note's tick, slide delayed by its length, gate per the
+        // tie rule (previous segments full + gate of last segment).
+        // The pre-2026-12-22 code left the tied-in note sitting in
+        // pendingTie while the tie-out assignment below
+        // (pendingTie = events.pop()) overwrote it, so with BOTH
+        // ties (X&{...}&Y -- HYDDRA M4:1,2 "b8&{b8g} &g1") the
+        // tied-in note VANISHED: 96 ticks of release tail, then a
+        // fresh attack straight into the slide. That is the
+        // "pitch bend around 1:20 is wrong" the user reported
+        // (the b8 hold at the start pitch is audible in the
+        // genuine capture and on YouTube; ours had a gap).
+        // With tie-in only (X&{...}) the old code still emitted
+        // the note separately, adding a spurious re-attack at the
+        // group start; the merge removes that too. A tied-in note
+        // at a DIFFERENT pitch (unused in the test songs) keeps
+        // the old separate-event behaviour via flushTie().
+        if (pendingTie && pendingTie.midi === notes[0].midi && pendingTie.glideFrom == null) {
+          const pre = pendingTie;
+          emitNote(notes[notes.length - 1].midi, pre.dur + total,
+            { glideFrom: notes[0].midi, glideTicks: notes[0].dur, glideDelayTicks: pre.dur });
+          const ev = events[events.length - 1];
+          ev.tick = pre.tick;
+          ev.gate = pre.dur + gateOf(total);
+          pendingTie = null;
+        } else {
+          flushTie();
+          emitNote(notes[notes.length - 1].midi, total, { glideFrom: notes[0].midi, glideTicks: notes[0].dur });
+        }
+        let k = i; while (s[k] === ' ' || s[k] === '\t') k++;
+        if (s[k] === '&') { pendingTie = events.pop(); pendingTie.tieOut = true; i = k + 1; } // {..} &note tie (space allowed): the original parser decides TONE_POL_REP by this '&' alone, even if the tie target turns out to be a rest or another {} group; drivers read ev.tieOut (see glideSteps in drivers/ym2151.js)
+        st.tick += total;
+      }
+      continue;
+    }
+
+    if (c === 't') { i++; const n = readNum(false); if (n) events.push({ type: 'tempo', tick: st.tick, tempo: n }); continue; }
+    if (c === 'l') { i++; const n = readNum(false); if (n) st.len = n; continue; }
+    if (c === 'o') { i++; const n = readNum(false); if (n !== null) st.oct = n; continue; }
+    if (c === '>') { st.oct++; i++; continue; }
+    if (c === '<') { st.oct--; i++; continue; }
+    if (c === 'q') { i++; const n = readNum(false); if (n !== null) { st.q = n; st.qTick = null; } continue; }
+    if (c === 'Q') { i++; const n = readNum(true); if (n !== null) st.qTick = n; continue; }
+    if (c === 'v' || c === 'V') {
+      const isV = c === 'V'; i++;
+      const rel = (s[i] === '+' || s[i] === '-') ? s[i] : null;
+      const n = readNum(false);
+      // Spec (mmldrv2.txt): default is V=0..127, v=0..15. The |V header
+      // swaps the ranges (v=0..127, V=0..15); |v restores the default.
+      // song.flags.volSwap carries the |V state. (FM VOL audit,
+      // 2026-12-21: previously the flag was recorded but never applied,
+      // so a |V song would have had every volume mis-scaled.)
+      const scale = (isV !== !!(song.flags && song.flags.volSwap)) ? 127 : 15;
+      if (n !== null) {
+        if (st.volScale !== scale) { st.vol = Math.round(st.vol / st.volScale * scale); st.volScale = scale; }
+        st.vol = rel === '+' ? st.vol + n : rel === '-' ? st.vol - n : n;
+        st.vol = Math.max(0, Math.min(scale, st.vol));
+        // Mirror the player's volume state (mmldrv.cpp drive()):
+        // a VOLUME15 (scale-15) command sets iVolume = VOL_TBL[v];
+        // a direct (scale-127) command sets iVolume = value and
+        // iVol15 = trunc(value*15/127) for later relative steps.
+        if (scale === 15) { st.iVol15 = st.vol; st.iVolume = VOL_TBL[st.iVol15]; }
+        else { st.iVolume = st.vol; st.iVol15 = Math.trunc(st.iVolume * 15 / 127); }
+      }
+      continue;
+    }
+    if (c === '@') {
+      i++;
+      if (s[i] === 'w' || s[i] === 'P') { const kind = s[i]; i++; readNum(false); diag('@' + kind); continue; }
+      const n = readNum(false); if (n !== null) st.tone = n; continue;
+    }
+    if (c === 'p') {
+      i++; const params = readParams();
+      if (params.length >= 2) { st.panLR = [params[0], params[1]]; st.pan = 3; }
+      else if (params.length === 1) { st.pan = params[0]; st.panLR = null; }
+      continue;
+    }
+    if (c === 'D') { i++; const n = readNum(true); if (n !== null) st.detune = n; continue; }
+    if (c === 'N') { i++; const n = readNum(true); if (n !== null) st.transpose = n; continue; }
+    if (c === 'E') {
+      i++;
+      if (s[i] === 'S') { i++; skipParams(); diag('ES'); continue; }
+      if (s[i] === 'F') { // EFn1,n2,n3,n4: SPW reverb/echo (mmldrv2.txt; applied in spw-fx.js)
+        i++; const params = readParams();
+        const ef = {
+          reverb: params[0] ?? 0, pattern: params[1] ?? 0,
+          echo: params[2] ?? 0, echoTime: params[3] ?? 0,
+        };
+        st.ef = ef;
+        events.push({ type: 'ef', tick: st.tick, ...ef });
+        continue;
+      }
+      const params = readParams();
+      // E command parameter conversion -- MATCH THE GENUINE MMLDRV
+      // END-TO-END, not the text labels: the genuine compiler
+      // (mmlparser.cpp) emits the five written values in text order
+      // AR,DR,SL,SR,RR, but the genuine sequencer (mmldrv.cpp,
+      // MMLDRV_CMD_ENV) reads the stream back as iAR,iDR,iSR,iRR,iSL
+      // and hands THAT struct to the chip drivers. So in the real
+      // driver the 3rd written value drives SR, the 4th drives RR
+      // and the 5th drives SL. Our env array layout is the DRIVER's
+      // [AR,DR,SL,SR,RR] (see SSGCore/SsgEnvMachine/spw-env), so the
+      // values are permuted here, at the exact point corresponding
+      // to the sequencer's read: [AR,DR,SL,SR,RR] :=
+      // [w0, w1, w4, w2, w3]. Verified against the genuine capture:
+      // with this conversion the ssgEnv write sequence reproduces
+      // softref/events/hyddra_fm.bin exactly (docs/SSG_AUDIT.md SSG
+      // envelope audit, 2026-12-22); the previous text-order reading
+      // (a SRC_TRUTH-era "fix" that only consulted the parser) made
+      // HYDDRA's SR 4x too fast and its RR 0 (frozen) instead of 4.
+      if (params.length >= 5) st.env = [params[0], params[1], params[4], params[2], params[3]];
+      continue;
+    }
+    if (c === 'L') { i++; const type = readNum(false); const params = readParams(); st.lfo = { type: type ?? 0, params }; continue; }
+    if (c === 'F') { st.ended = true; i++; continue; }
+    if (c === 'J') { if (st.loopTick === null) st.loopTick = st.tick; i++; continue; }
+    if (c === 'w') { i++; const n = readNum(false); events.push({ type: 'reg', tick: st.tick, kind: 'noisePeriod', value: n ?? 0 }); continue; }
+    if (c === 'P') { i++; const n = readNum(false); events.push({ type: 'reg', tick: st.tick, kind: 'ssgMixer', value: n ?? 0 }); continue; }
+    if (c === 'y') { // y<addr>,<data>
+      i++; const a = readNum(false);
+      if (s[i] === ',') { i++; const d = readNum(false); events.push({ type: 'reg', tick: st.tick, kind: 'raw', addr: a, value: d }); }
+      else diag('yFM');
+      continue;
+    }
+    if (c === 'm') {
+      if (s[i + 1] === 'v') { // mv[0..127]: module volume (mmldrv2.txt)
+        i += 2; const n = readNum(false);
+        if (n !== null) events.push({ type: 'moduleVol', tick: st.tick, value: Math.max(0, Math.min(127, n)) });
+        continue;
+      }
+      i++; readNum(false); continue; // channel mask m[n]
+    }
+    if (c === 'M') { i++; readNum(false); diag('modeChange'); continue; }
+    if (c === 'H') { i++; skipParams(); diag('H'); continue; }
+    if (c === 'S') { i++; skipParams(); diag('S-effectmode'); continue; }
+    if (c === 'A') { // A arpeggio / AC / APL
+      if (s.startsWith('APL', i)) { i += 3; skipParams(); diag('APL'); continue; }
+      if (s.startsWith('AC', i)) { i += 2; readNum(false); diag('AC'); continue; }
+      i++; skipParams(); diag('A-arpeggio'); continue;
+    }
+    if (c === 'R') { // R rhythm vol / RP
+      if (s.startsWith('RP', i)) { i += 2; readNum(false); diag('RP'); continue; }
+      i++; readNum(false); diag('R'); continue;
+    }
+    if (c === '(' || c === ')') { // (n = volume DOWN, )n = volume UP (mmlparser VOLUME_DOWN/VOLUME_UP; the sign was inverted here before -- unused by both test songs)
+      i++; const n = readNum(true) ?? 1;
+      const d = (c === '(' ? -n : n);
+      if (st.volScale === 15) {
+        st.iVol15 = Math.max(0, Math.min(15, st.iVol15 + d));
+        st.iVolume = VOL_TBL[st.iVol15];
+        st.vol = st.iVol15;
+      } else {
+        st.iVolume = Math.max(0, Math.min(127, st.iVolume + d));
+        st.iVol15 = Math.trunc(st.iVolume * 15 / 127);
+        st.vol = st.iVolume;
+      }
+      continue;
+    }
+    if (c === '!') { i++; readNum(false); continue; } // leftover macro ref (should have been expanded)
+    // unknown: skip char + following numbers/commas
+    diag('unknown:' + c);
+    i++;
+    while (i < s.length && /[0-9,.\-+x]/.test(s[i])) i++;
+  }
+  flushTie();
+  events.loopTick = st.loopTick;
+  events.endTick = st.tick;
+  return events;
+}
+
+// tick -> seconds using the song tempo map
+export function tickToSec(song, tick) {
+  let sec = 0, prev = 0, tempo = song.tempoMap[0][1];
+  for (const [t, tp] of song.tempoMap) {
+    if (t >= tick) break;
+    sec += (t - prev) * 60 / (tempo * QUARTER);
+    prev = t; tempo = tp;
+  }
+  sec += (tick - prev) * 60 / (tempo * QUARTER);
+  return sec;
+}

@@ -1,0 +1,37 @@
+fmgen — FM Sound Generator with OPN/OPM interface
+Copyright (C) by cisc 1998, 2003. (cisc@retropc.net)
+Version: fmgen 008 (2003-09-02)
+
+This project (WEB版MMLDRV, local / free / non-commercial use only)
+incorporates the fmgen 008 C++ sources written by cisc, obtained by
+the user from the author's original distribution and used under the
+terms stated in the accompanying readme (fmgen-readme.txt in this
+directory, reproduced verbatim from the distribution):
+
+  - the origin (author and copyright) must be stated;
+  - redistribution must be free of charge;
+  - modified source code, when redistributed, must state the
+    modifications;
+  - when the source code is redistributed, the readme text must be
+    attached without any modification;
+  - commercial use (including shareware) requires the author's prior
+    consent.
+
+Modifications: the fmgen sources themselves are UNMODIFIED
+(third_party/fmgen_user/fmgen/). This project only ADDS new files of
+its own around them:
+
+  - src/wasm/fmgen_wrapper.cpp — a C ABI wrapper (create / write /
+    render) around FM::OPM and FM::OPNA, compiled with Emscripten to
+    src/engine/fmgen/fmgen.wasm (+ fmgen.js glue);
+  - src/engine/fmgen-core.js — the JavaScript adapter exposing the
+    project's common write/render core interface.
+
+Build command (for reference):
+  em++ -O3 -std=c++14 -I third_party/fmgen_user/fmgen \
+    fmgen.cpp fmtimer.cpp opm.cpp opna.cpp psg.cpp file.cpp \
+    src/wasm/fmgen_wrapper.cpp \
+    -s MODULARIZE=1 -s EXPORT_ES6=1 \
+    -s EXPORTED_FUNCTIONS='[...]' \
+    -s EXPORTED_RUNTIME_METHODS='["cwrap","HEAPF32"]' \
+    -s ALLOW_MEMORY_GROWTH=1 -o src/engine/fmgen/fmgen.js

@@ -1,0 +1,389 @@
+// WEB版MMLDRV main-thread app (general UI).
+// Sources of songs:
+//   - preset: built-in VALKEN / HYDDRA under presets/ (fetched over
+//     HTTP). These play WITH the fitted per-song staging in
+//     mix-gains.js (docs/BALANCE.md), as before.
+//   - paste / file: user-supplied MML. These play at NEUTRAL staging
+//     (worklet init flag neutralMix) even if their module signature
+//     happens to match a preset song.
+// Compilation / sample resolution live in src/prepare.js (shared with
+// the headless verification tools). Master volume is a plain
+// GainNode on this side; the worklet protocol is unchanged apart
+// from the additive neutralMix flag.
+
+import { tickToSec } from './mml/compiler.js';
+import { compileSong, resolveSamples, computeLoopTick, workletSamples } from './prepare.js';
+import { highlightText } from './editor-highlight.js';
+
+const $ = (id) => document.getElementById(id);
+let ctx = null, node = null, gainNode = null;
+let current = null; // { name, source, song, built, sampleData, missing, status, loopTick, totalSec }
+const sampleStore = new Map(); // lowercase name -> { name, data: ArrayBuffer }
+
+function log(msg) { $('log').textContent += msg + '\n'; $('log').scrollTop = 1e9; }
+function fmtSec(sec) {
+  if (!isFinite(sec)) sec = 0;
+  const m = Math.floor(sec / 60), s = sec - m * 60;
+  return `${m}:${s.toFixed(1).padStart(4, '0')}`;
+}
+// Invert tickToSec by binary search (tempoMap-aware).
+function secToTick(song, sec) {
+  let lo = 0, hi = song.totalTicks;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (tickToSec(song, mid) <= sec) lo = mid; else hi = mid - 1;
+  }
+  return lo;
+}
+
+// ---------- MML editor ----------
+// The editor pane follows the mmldrv2 bundled editor's conventions
+// (see index.html CSS notes and src/editor-highlight.js): line-number
+// gutter, syntax colors rendered on a backdrop behind a transparent
+// textarea, caret-line underline, error/issue line markers, tab = 4.
+// Known tradeoff of the backdrop technique: the textarea's own text
+// is transparent, so IME composition text is not visible inline while
+// composing (committed text appears normally). MML input is almost
+// entirely ASCII, so this is acceptable for v1.
+const ta = $('mmlText');
+let edFontPx = 14; // matches --edfs default in index.html
+let edLines = [], edNums = [];
+let edCaretLine = 1;
+let edErrorLine = null;       // 1-based line of a thrown compile error
+let edIssueLines = new Set(); // 1-based lines from diagnostics.lineIssues
+let edRenderQueued = false;
+const escHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function applyEditorMarks() {
+  edLines.forEach((el, i) => {
+    const ln = i + 1;
+    el.classList.toggle('errline', ln === edErrorLine);
+    el.classList.toggle('issueline', ln !== edErrorLine && edIssueLines.has(ln));
+    el.classList.toggle('caret', ln === edCaretLine);
+  });
+  edNums.forEach((el, i) => {
+    const ln = i + 1;
+    el.classList.toggle('err', ln === edErrorLine);
+    el.classList.toggle('issue', ln !== edErrorLine && edIssueLines.has(ln));
+  });
+}
+function syncEditorScroll() {
+  $('backdropCode').style.transform = `translate(${-ta.scrollLeft}px, ${-ta.scrollTop}px)`;
+  $('gutterInner').style.transform = `translateY(${-ta.scrollTop}px)`;
+}
+function renderEditor() {
+  const lines = ta.value.split('\n');
+  const hl = highlightText(ta.value);
+  $('gutterInner').innerHTML = lines.map((_, i) => `<div class="gnum">${i + 1}</div>`).join('');
+  $('backdropCode').innerHTML = hl.map(segs =>
+    '<div class="bl">' + segs.map(s => s.cls ? `<span class="tk-${s.cls}">${escHtml(s.text)}</span>` : escHtml(s.text)).join('') + '</div>'
+  ).join('');
+  edLines = [...$('backdropCode').children];
+  edNums = [...$('gutterInner').children];
+  $('gutter').style.width = `calc(${String(lines.length).length}ch + 26px)`;
+  edCaretLine = ta.value.slice(0, ta.selectionStart).split('\n').length;
+  applyEditorMarks();
+  syncEditorScroll();
+}
+function queueRenderEditor() {
+  if (edRenderQueued) return;
+  edRenderQueued = true;
+  requestAnimationFrame(() => { edRenderQueued = false; renderEditor(); });
+}
+function clearEditorMarks() {
+  edErrorLine = null;
+  edIssueLines = new Set();
+  applyEditorMarks();
+}
+// Mirror of the genuine editor's error behaviour: red marker on the
+// error line + GoTo that line (scroll & select it).
+function markErrorLine(line) {
+  edErrorLine = line;
+  edIssueLines = new Set();
+  applyEditorMarks();
+  gotoEditorLine(line);
+}
+function gotoEditorLine(line) {
+  const lines = ta.value.split('\n');
+  const target = Math.min(Math.max(1, line), lines.length);
+  let start = 0;
+  for (let i = 0; i < target - 1; i++) start += lines[i].length + 1;
+  const lh = edFontPx * 1.5;
+  ta.focus();
+  ta.setSelectionRange(start, start + lines[target - 1].length);
+  ta.scrollTop = Math.max(0, (target - 1) * lh - lh * 2);
+  edCaretLine = target;
+  applyEditorMarks();
+  syncEditorScroll();
+}
+ta.addEventListener('scroll', syncEditorScroll);
+ta.addEventListener('input', () => {
+  // Editing invalidates compile-time marks (positions may shift).
+  if (edErrorLine !== null || edIssueLines.size) { edErrorLine = null; edIssueLines = new Set(); }
+  queueRenderEditor();
+});
+for (const ev of ['keyup', 'click', 'select']) ta.addEventListener(ev, () => {
+  const ln = ta.value.slice(0, ta.selectionStart).split('\n').length;
+  if (ln !== edCaretLine) { edCaretLine = ln; applyEditorMarks(); }
+});
+ta.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab') {
+    // Genuine editor: Tab inserts a literal tab (tab width 4).
+    e.preventDefault();
+    ta.setRangeText('\t', ta.selectionStart, ta.selectionEnd, 'end');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    loadAndPlay();
+  }
+});
+document.querySelectorAll('.fsBtn').forEach(b => b.addEventListener('click', () => {
+  edFontPx = +b.dataset.fs;
+  $('editor').style.setProperty('--edfs', edFontPx + 'px');
+  document.querySelectorAll('.fsBtn').forEach(x => x.classList.toggle('on', x === b));
+}));
+function loadFromEditor() {
+  const text = ta.value;
+  if (!text.trim()) { $('status').textContent = 'MMLが空です'; return false; }
+  loadMMLText(text, '貼り付けMML', 'paste');
+  return !!current;
+}
+function loadAndPlay() { if (loadFromEditor()) $('play').click(); }
+
+// ---------- diagnostics / info rendering ----------
+function renderInfo() {
+  const diag = $('diag');
+  if (!current) {
+    $('songInfo').textContent = 'まだ曲が読み込まれていません';
+    diag.innerHTML = '';
+    $('sampleList').innerHTML = '';
+    $('play').disabled = true;
+    return;
+  }
+  const { song, built } = current;
+  const rows = built.modules.map(m =>
+    `<tr><td>M${m.module}</td><td>${m.chip}</td><td>${m.chip === 'YM2151' && m.clock ? (m.clock / 1e6).toFixed(6).replace(/0+$/, '').replace(/\.$/, '') + ' MHz' : '—'}</td><td>${m.channels.join(', ')}</td><td>${m.notes}</td></tr>`).join('');
+  $('songInfo').innerHTML =
+    `<b>${current.name}</b>${song.title ? ' — ' + song.title : ''}<br>` +
+    `総Tick ${built.totalTicks} / 約 ${tickToSec(song, built.totalTicks).toFixed(1)} 秒 / ops ${built.ops.length}` +
+    `<table style="margin-top:8px"><tr><th>モジュール</th><th>チップ</th><th>クロック</th><th>ch</th><th>音数</th></tr>${rows}</table>`;
+
+  let html = '';
+  const uns = Object.entries(song.diagnostics.unsupported);
+  if (uns.length) html += `<div class="warn">⚠ 未対応コマンド: ${uns.map(([k, v]) => `${k}×${v}`).join(', ')}</div>`;
+  for (const li of (song.diagnostics.lineIssues || []).slice(0, 10))
+    html += `<div class="warn">⚠ ${li.line ? li.line + '行目: ' : ''}${li.message}</div>`;
+  for (const n of song.diagnostics.notes.slice(0, 10)) html += `<div>note: ${n}</div>`;
+  if (current.missing.length)
+    html += `<div class="err">⚠ SPWサンプル ${current.missing.length} 件が未読込です（その音は鳴りません）: ${current.missing.join(', ')}</div>`;
+  diag.innerHTML = html;
+
+  // per-sample status list
+  const items = current.status.map(s => {
+    if (s.state === 'ok') return `<li><span class="st-ok">○</span> ${s.file}</li>`;
+    if (s.state === 'twin') return `<li><span class="st-twin">○</span> ${s.file}（${s.via} で代替）</li>`;
+    if (s.state === 'error') return `<li><span class="st-missing">×</span> ${s.file}（デコード失敗: ${s.error}）</li>`;
+    return `<li><span class="st-missing">×</span> ${s.file}（未読込）</li>`;
+  });
+  $('sampleList').innerHTML = items.join('') +
+    (sampleStore.size ? `<li class="note">読込済みファイル: ${sampleStore.size} 件</li>` : '');
+  $('play').disabled = false;
+  $('pos').textContent = `0:00.0 / ${fmtSec(tickToSec(song, built.totalTicks))}（tick 0 / ${built.totalTicks}）`;
+  $('progFill').style.width = '0%';
+}
+
+function refreshSamples() {
+  if (!current) return;
+  const r = resolveSamples(current.song, sampleStore);
+  current.sampleData = r.sampleData;
+  current.missing = r.missing;
+  current.status = r.status;
+  renderInfo();
+}
+
+// ---------- song loading ----------
+function loadMMLText(text, name, source) {
+  let compiled;
+  try {
+    compiled = compileSong(text);
+  } catch (e) {
+    current = null;
+    renderInfo();
+    $('diag').innerHTML = `<div class="err">⚠ コンパイルエラー${e.line ? `（${e.line}行目）` : ''}: ${e.message}</div>`;
+    $('status').textContent = '読み込みに失敗しました';
+    log(`⚠ ${name}: コンパイルエラー${e.line ? `（${e.line}行目）` : ''}: ${e.message}`);
+    if (e.line && source !== 'preset') markErrorLine(e.line);
+    return;
+  }
+  current = {
+    name, source,
+    song: compiled.song, built: compiled.built,
+    sampleData: {}, missing: [], status: [],
+    loopTick: computeLoopTick(compiled.song),
+  };
+  refreshSamples();
+  // Editor line marks reflect the editor's own text; preset loads do
+  // not touch the textarea, so they clear any stale marks instead.
+  if (source !== 'preset') {
+    edErrorLine = null;
+    edIssueLines = new Set((compiled.song.diagnostics.lineIssues || []).filter(i => i.line).map(i => i.line));
+    applyEditorMarks();
+  } else {
+    clearEditorMarks();
+  }
+  const { song, built } = current;
+  log(`🎵 ${name}${song.title ? ' — ' + song.title : ''}（${source === 'preset' ? 'プリセット' : 'ユーザーMML'}）`);
+  log(`モジュール: ${built.modules.map(m => `M${m.module}=${m.chip}(${m.channels.length}ch/${m.notes}音)`).join('  ')}`);
+  if (current.missing.length) log(`⚠ SPWサンプル未読込: ${current.missing.join(', ')}`);
+  $('status').textContent = '準備完了 — 再生できます';
+}
+
+async function addSampleFiles(fileList) {
+  let added = 0;
+  for (const f of [...fileList]) {
+    if (!/\.(wav|mpd)$/i.test(f.name)) continue;
+    sampleStore.set(f.name.toLowerCase(), { name: f.name, data: await f.arrayBuffer() });
+    added++;
+  }
+  if (added) {
+    log(`サンプル追加: ${added} 件（累計 ${sampleStore.size} 件）`);
+    refreshSamples();
+  }
+  return added;
+}
+
+// ---------- presets ----------
+async function loadPresets() {
+  let manifest;
+  try { manifest = await (await fetch('presets/manifest.json')).json(); }
+  catch { return; } // no preset bundle bundled (public build): the
+  // preset section stays hidden (it starts as display:none).
+  const box = $('presets');
+  box.innerHTML = '';
+  $('presetSection').style.display = '';
+  for (const p of manifest) {
+    const b = document.createElement('button');
+    b.className = 'preset';
+    b.textContent = '▶ ' + p.label;
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        const base = `presets/${p.id}/`;
+        const mmlBuf = await (await fetch(base + p.mml)).arrayBuffer();
+        for (const name of p.samples) {
+          const data = await (await fetch(base + 'pcm_spw/' + name)).arrayBuffer();
+          sampleStore.set(name.toLowerCase(), { name, data });
+        }
+        loadMMLText(new TextDecoder('shift_jis').decode(mmlBuf), p.mml, 'preset');
+      } catch (e) {
+        log('⚠ プリセット読込失敗: ' + e.message);
+        $('status').textContent = 'プリセット読込に失敗しました';
+      }
+      b.disabled = false;
+    });
+    box.appendChild(b);
+  }
+}
+
+// ---------- input wiring ----------
+$('loadText').addEventListener('click', loadFromEditor);
+$('loadDemo').addEventListener('click', async () => {
+  try {
+    const text = await (await fetch('demo.mml')).text();
+    ta.value = text;
+    renderEditor();
+    loadMMLText(text, 'デモMML', 'paste');
+  } catch (e) {
+    log('⚠ デモ読込失敗: ' + e.message);
+    $('status').textContent = 'デモの読み込みに失敗しました';
+  }
+});
+$('mmlFile').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const text = new TextDecoder('shift_jis').decode(await f.arrayBuffer());
+  $('mmlText').value = text;
+  renderEditor();
+  loadMMLText(text, f.name, 'file');
+  e.target.value = '';
+});
+$('sampleFiles').addEventListener('change', async (e) => {
+  await addSampleFiles(e.target.files);
+  e.target.value = '';
+});
+const dz = $('dropZone');
+for (const ev of ['dragenter', 'dragover']) dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('over'); });
+for (const ev of ['dragleave', 'drop']) dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('over'); });
+dz.addEventListener('drop', async (e) => {
+  const files = [...e.dataTransfer.files];
+  const mml = files.find(f => /\.mml$/i.test(f.name));
+  if (mml) {
+    const text = new TextDecoder('shift_jis').decode(await mml.arrayBuffer());
+    $('mmlText').value = text;
+    renderEditor();
+    loadMMLText(text, mml.name, 'file');
+  }
+  await addSampleFiles(files);
+});
+
+// ---------- playback ----------
+async function ensureNode() {
+  if (node) return;
+  await ctx.audioWorklet.addModule('src/engine/worklet.js');
+  node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+  gainNode = ctx.createGain();
+  gainNode.gain.value = $('vol').value / 100;
+  node.connect(gainNode);
+  gainNode.connect(ctx.destination);
+  node.port.onmessage = (e) => {
+    const d = e.data;
+    if (d.type === 'ready' && current) current.totalSec = d.totalSec;
+    if (d.type === 'progress' && current) {
+      const total = current.totalSec || tickToSec(current.song, current.built.totalTicks);
+      const tick = secToTick(current.song, Math.min(d.sec, total));
+      $('status').textContent = '再生中…';
+      $('pos').textContent = `${fmtSec(d.sec)} / ${fmtSec(total)}（tick ${tick} / ${current.built.totalTicks}）`;
+      $('progFill').style.width = total > 0 ? Math.min(100, d.sec / total * 100) + '%' : '0%';
+    }
+    if (d.type === 'ended') { $('status').textContent = '終了'; }
+    if (d.type === 'looped') log('↩ ループしました');
+    if (d.type === 'missing') log('⚠ サンプル未デコード: ' + d.file);
+    if (d.type === 'note') log('ℹ ' + d.msg);
+  };
+}
+
+$('play').addEventListener('click', async () => {
+  if (!current) return;
+  if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+  await ctx.resume();
+  await ensureNode();
+  if (!ensureNode.wasmBinary) {
+    try { ensureNode.wasmBinary = await (await fetch('src/engine/ymfm/ymfm.wasm')).arrayBuffer(); }
+    catch { ensureNode.wasmBinary = null; }
+  }
+  if (!ensureNode.fmgenWasmBinary) {
+    try { ensureNode.fmgenWasmBinary = await (await fetch('src/engine/fmgen/fmgen.wasm')).arrayBuffer(); }
+    catch { ensureNode.fmgenWasmBinary = null; }
+  }
+  node.port.postMessage({
+    type: 'init',
+    modules: current.built.modules, ops: current.built.ops, tempoMap: current.built.tempoMap,
+    totalTicks: current.built.totalTicks, loopTick: current.loopTick,
+    samples: workletSamples(current.sampleData),
+    missingSamples: current.missing,
+    wasmBinary: ensureNode.wasmBinary || undefined,
+    fmgenWasmBinary: ensureNode.fmgenWasmBinary || undefined,
+    fmCore: ($('fmcore') && $('fmcore').value) || 'fmgen',
+    neutralMix: current.source !== 'preset',
+  });
+  node.port.postMessage({ type: 'play' });
+  $('status').textContent = '再生中…';
+});
+$('stop').addEventListener('click', () => {
+  if (node) node.port.postMessage({ type: 'stop' });
+  $('status').textContent = '停止';
+});
+$('vol').addEventListener('input', () => { if (gainNode) gainNode.gain.value = $('vol').value / 100; });
+
+renderEditor();
+loadPresets();

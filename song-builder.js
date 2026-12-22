@@ -1,0 +1,60 @@
+// Builds the merged, tick-sorted op stream for ALL modules of a song.
+// This is the simultaneous-playback unit: YM2151 + YM2608 + SPW ops are
+// interleaved on one timeline and consumed by a single worklet clock.
+import { YM2151Driver, OPM_CLOCK } from '../drivers/ym2151.js';
+import { YM2608Driver } from '../drivers/ym2608.js';
+import { SPWDriver } from '../drivers/spw.js';
+
+export function buildSongOps(song) {
+  const modules = [];
+  const allOps = [];
+  const perModule = {};
+  // YM2151 chip clocks follow the genuine Internal interface's slot
+  // order (docs/SOFT_REF.md): the first YM2151 module (lowest module
+  // number) runs at 4 MHz, any further YM2151 module at
+  // 3.579545 MHz. The clock selects the driver's m_iToneOffset
+  // (genuine setToneNo clock compensation) and is reported in the
+  // module info so the core factories use the same clock.
+  const ym2151Modules = Object.keys(song.modules)
+    .filter(m => (song.modules[m] || '').toUpperCase() === 'YM2151')
+    .map(Number).sort((a, b) => a - b);
+  const clockFor2151 = (mod) => (ym2151Modules.indexOf(mod) === 0 ? 4000000 : OPM_CLOCK);
+  for (const ch of song.channels) {
+    const chip = (song.modules[ch.module] || '').toUpperCase();
+    let driver;
+    if (chip === 'YM2151') driver = new YM2151Driver(ch.module, clockFor2151(ch.module));
+    else if (chip === 'YM2608') driver = new YM2608Driver(ch.module);
+    else if (chip === 'SPW' || chip === 'SPPCM') driver = new SPWDriver(ch.module);
+    else {
+      (song.diagnostics.unsupported['module:' + chip] ||= 0);
+      song.diagnostics.unsupported['module:' + chip]++;
+      continue;
+    }
+    let chanOps;
+    try {
+      chanOps = driver.compileChannel(ch, song, song.diagnostics);
+    } catch (e) {
+      // Attribute driver-level failures to the channel's first source
+      // line (set by the compiler) when nothing better is available.
+      if (e && typeof e === 'object' && e.line === undefined && ch.firstLine) e.line = ch.firstLine;
+      throw e;
+    }
+    const ops = chanOps.map(o => ({ ...o, module: ch.module, chip }));
+    perModule[ch.module] = perModule[ch.module] || { chip, ops: 0, notes: 0, channels: new Set() };
+    perModule[ch.module].ops += ops.length;
+    perModule[ch.module].notes += ch.events.filter(e => e.type === 'note').length;
+    perModule[ch.module].channels.add(ch.ch);
+    allOps.push(...ops);
+  }
+  for (const [mod, info] of Object.entries(perModule)) {
+    modules.push({ module: +mod, chip: info.chip, ops: info.ops, notes: info.notes, channels: [...info.channels].sort((a, b) => a - b), ...(info.chip === 'YM2151' ? { clock: clockFor2151(+mod) } : {}) });
+    // YM2608: register 0x29 bit7 selects 6-channel mode. Without it,
+    // part-II FM channels (4-6) are muted (real hardware behaviour;
+    // ymfm models it via its IRQ-enable/mode register, reset value
+    // 0x1f = 3ch mode). Emit once per module at tick 0. The JS fallback
+    // core ignores 0x29, so this is safe for both cores.
+    if (info.chip === 'YM2608') allOps.push({ tick: 0, module: +mod, chip: info.chip, addr: 0x29, data: 0x80 });
+  }
+  allOps.sort((a, b) => a.tick - b.tick);
+  return { ops: allOps, modules, totalTicks: song.totalTicks, tempoMap: song.tempoMap, title: song.title };
+}

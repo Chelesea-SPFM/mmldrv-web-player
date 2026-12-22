@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WEB版MMLDRV — ブラウザで鳴らすMMLプレイヤー</title>
+<style>
+:root{--bg:#14161f;--panel:#1e2130;--line:#444a63;--txt:#eef;--sub:#aab;--accent:#ff7eb6;--ok:#7ee2a0;--warn:#ffd479;--err:#ff8f8f}
+*{box-sizing:border-box}
+body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--txt);margin:0;padding:20px}
+main{max-width:920px;margin:auto}
+h1{font-size:22px;margin:4px 0 6px}
+h2{font-size:15px;margin:0 0 10px;color:var(--sub);letter-spacing:.05em}
+section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:14px 0}
+button{font-size:15px;padding:9px 20px;border:0;border-radius:999px;margin:4px 8px 4px 0;cursor:pointer;background:#39405e;color:#fff}
+button:disabled{opacity:.4;cursor:default}
+#play{background:var(--accent);color:#20101a;font-weight:700;font-size:16px;padding:10px 26px}
+.preset{font-weight:700}
+.note{color:var(--sub);line-height:1.7;font-size:13.5px}
+code{color:var(--warn)}
+a{color:#8fd0ff}
+/* ---- MML editor: modelled on the editor bundled with mmldrv2 ----
+   Genuine conventions (third_party/mmldrv2src .../window/mmlwindow.cpp
+   + GTextEditor): black background, white text, gray line numbers
+   RGB(128,128,128), selection RGB(40,80,140), caret line underlined
+   in gray, tab width 4, MS Gothic fixed-pitch font. Highlight colors:
+   comment // = RGB(255,255,80), '|'-initial lines = RGB(80,200,255),
+   '!'-initial lines = RGB(255,160,80), channel headers = RGB(128,255,128),
+   error marker = RGB(255,64,64). See src/editor-highlight.js. */
+#editor{--edfs:14px;--edlh:calc(var(--edfs)*1.5);--edfont:"MS Gothic","ＭＳ ゴシック",ui-monospace,Menlo,Consolas,monospace;display:flex;background:#000;border:1px solid var(--line);border-radius:10px;overflow:hidden;height:300px}
+#gutter{flex:0 0 auto;overflow:hidden;background:#000;border-right:1px solid #333;padding:10px 0}
+.gnum{height:var(--edlh);line-height:var(--edlh);font-family:var(--edfont);font-size:var(--edfs);color:#808080;text-align:right;padding:0 8px 0 10px;white-space:nowrap}
+.gnum.err{color:#ff4040;font-weight:700}
+.gnum.issue{color:#ffb340;font-weight:700}
+#stage{position:relative;flex:1 1 auto;min-width:0}
+#backdrop{position:absolute;inset:0;margin:0;padding:10px 12px;overflow:hidden;pointer-events:none}
+#backdropCode{display:block;will-change:transform;font-family:var(--edfont);font-size:var(--edfs);line-height:var(--edlh);tab-size:4;color:#fff}
+.bl{height:var(--edlh);line-height:var(--edlh);white-space:pre}
+.bl.caret{box-shadow:inset 0 -1px 0 #808080}
+.bl.errline{background-image:linear-gradient(#ff4040,#ff4040);background-position:left bottom;background-size:2ch 2px;background-repeat:no-repeat}
+.bl.issueline{background-image:linear-gradient(#ffb340,#ffb340);background-position:left bottom;background-size:2ch 2px;background-repeat:no-repeat}
+.tk-pipe{color:#50c8ff}.tk-macro{color:#ffa050}.tk-comment{color:#ffff50}.tk-chan{color:#80ff80}
+#mmlText{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:10px 12px;border:0;outline:none;resize:none;background:transparent;color:transparent;caret-color:#fff;font-family:var(--edfont);font-size:var(--edfs);line-height:var(--edlh);tab-size:4;white-space:pre;overflow:auto}
+#mmlText::selection{background:rgb(40,80,140);color:transparent}
+#mmlText::placeholder{color:#667}
+.fsBtn.on{background:var(--accent);color:#20101a;font-weight:700}
+input[type=file]{margin:6px 0}
+select{background:#12141d;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+#dropZone{border:2px dashed var(--line);border-radius:10px;padding:16px;text-align:center;color:var(--sub);font-size:14px}
+#dropZone.over{border-color:var(--accent);color:var(--txt)}
+table{border-collapse:collapse;font-size:13.5px}
+th,td{border:1px solid var(--line);padding:4px 10px;text-align:left}
+th{color:var(--sub);font-weight:600}
+ul.samples{list-style:none;margin:6px 0;padding:0;font-size:13px;font-family:ui-monospace,monospace}
+ul.samples li{padding:2px 0}
+.st-ok{color:var(--ok)}.st-missing{color:var(--err)}.st-twin{color:var(--warn)}
+#diag{font-size:13.5px;line-height:1.7}
+#diag .err{color:var(--err)}#diag .warn{color:var(--warn)}
+#log{background:#12141d;border:1px solid var(--line);border-radius:10px;padding:10px;font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap;height:110px;overflow:auto}
+#prog{height:10px;background:#12141d;border:1px solid var(--line);border-radius:99px;overflow:hidden;margin:10px 0 4px}
+#progFill{height:100%;width:0%;background:var(--accent)}
+#pos{font-family:ui-monospace,monospace;font-size:14px}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+label.vol{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--sub)}
+input[type=range]{accent-color:var(--accent)}
+</style></head><body><main>
+<h1>🎵 WEB版MMLDRV</h1>
+<p class="note">mmldrv2 のMMLをブラウザだけで再生するプレイヤーです。YM2151 / YM2608 / SPW(SPPCM) の複数モジュールを同時再生します（FMコアは純正相当の fmgen WASM が既定）。MMLを貼り付けてエディタで編集し、そのまま再生できます。まずは「デモを読み込む」で試せます。</p>
+
+<section id="presetSection" style="display:none">
+<h2>プリセット曲（ワンクリック）</h2>
+<div id="presets"><span class="note">読み込み中…</span></div>
+<p class="note">プリセットは検証済みのバランス調整（docs/BALANCE.md）で鳴ります。自分で貼り付けたMMLは調整なし（等倍）で鳴ります。</p>
+</section>
+
+<section>
+<h2>MMLを読み込む</h2>
+<div class="row" style="margin-bottom:8px">
+<span class="note">文字サイズ:</span>
+<button class="fsBtn" data-fs="12">小</button>
+<button class="fsBtn on" data-fs="14">中</button>
+<button class="fsBtn" data-fs="16">大</button>
+<span class="note">Ctrl+Enter: 読み込んで再生 ／ Tab: タブ挿入（幅4）／ 色分け・行番号は純正mmldrv2付属エディタ準拠</span>
+</div>
+<div id="editor">
+<div id="gutter"><div id="gutterInner"></div></div>
+<div id="stage">
+<pre id="backdrop" aria-hidden="true"><code id="backdropCode"></code></pre>
+<textarea id="mmlText" wrap="off" spellcheck="false" placeholder="ここにMMLテキストを貼り付けて「読み込む」を押してください（文字コードはUTF-8前提。Shift_JISのファイルは下のファイル選択からどうぞ）"></textarea>
+</div>
+</div>
+<div class="row" style="margin-top:8px">
+<button id="loadText">読み込む</button>
+<button id="loadDemo">デモを読み込む</button>
+<label>MMLファイル: <input type="file" id="mmlFile" accept=".mml,.txt"></label>
+</div>
+</section>
+
+<section>
+<h2>SPWサンプル（.wav / .mpd）</h2>
+<div id="dropZone">サンプルファイルをここにドラッグ＆ドロップ<br><span style="font-size:12px">（.mml ファイルを落とすと曲として読み込みます）</span></div>
+<label>ファイルから追加: <input type="file" id="sampleFiles" accept=".wav,.mpd" multiple></label>
+<ul class="samples" id="sampleList"></ul>
+</section>
+
+<section>
+<h2>曲情報・診断</h2>
+<div id="songInfo" class="note">まだ曲が読み込まれていません</div>
+<div id="diag"></div>
+</section>
+
+<section>
+<h2>再生</h2>
+<div class="row">
+<button id="play" disabled>▶ 再生</button><button id="stop">■ 停止</button>
+<span id="status" class="note">曲を読み込んでください</span>
+</div>
+<div id="prog"><div id="progFill"></div></div>
+<div class="row">
+<span id="pos">0:00.0 / 0:00.0（tick 0 / 0）</span>
+<label class="vol">音量 <input type="range" id="vol" min="0" max="100" value="100"></label>
+<label class="vol">FMコア <select id="fmcore">
+<option value="fmgen" selected>fmgen（純正相当）</option>
+<option value="ymfm">ymfm</option>
+<option value="js">JS近似コア</option>
+</select></label>
+</div>
+<pre id="log"></pre>
+</section>
+
+<section>
+<h2>クレジット・ライセンス</h2>
+<p class="note">FM音源コア「fmgen」は cisc 氏作（FM Sound Generator, Copyright (C) cisc 1998, 2003）です。本プレイヤーでは fmgen 008 のソースコードを無改変で使用し、WebAssembly 化のための wrapper とアダプタのみを本プロジェクトが追加しています。ライセンス条件の原文は <a href="licenses/fmgen-readme.txt">fmgen readme（原文）</a>、クレジットと追加・変更点の明示は <a href="licenses/fmgen-CREDITS.txt">fmgen CREDITS</a> をご覧ください。<br>
+FM音源コア「ymfm」は Aaron Giles 氏作です（BSD 3-Clause License、<a href="licenses/ymfm-LICENSE.txt">ライセンス全文</a>）。<br>
+このプレイヤーは mmldrv2 のMML仕様をブラウザ上に再実装したもので、無償・非商用で公開しています。再生できる曲のデータは同梱していません。お手持ちのMMLを貼り付けてお使いください。</p>
+</section>
+
+<p class="note">このページは静的ホスティング（GitHub Pages 等）で動作します。AudioWorklet のため http(s) での配信が必要です（file:// では動きません）。ローカルで試す場合は、このフォルダで <code>python3 -m http.server 8765</code> を起動し、Chromeで <code>http://127.0.0.1:8765/</code> を開いてください。</p>
+</main>
+<script type="module" src="src/app.js"></script>
+</body></html>
