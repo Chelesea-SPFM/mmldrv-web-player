@@ -14,17 +14,34 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v13';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v13';
-import { highlightText } from './editor-highlight.js?v=v13';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v13';
-import { createEditorPopout } from './editor-popout.js?v=v13';
-import { mixGainsFor } from './mix-gains.js?v=v13';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v13';
-import { encodeSjis } from './sjis-encode.js?v=v13';
-import { createStoreZip } from './zip-store.js?v=v13';
+import { tickToSec } from './compiler.js?v=v14';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v14';
+import { highlightText } from './editor-highlight.js?v=v14';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v14';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v14';
+import { APP_VERSION } from './version.js?v=v14';
+import { mixGainsFor } from './mix-gains.js?v=v14';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v14';
+import { encodeSjis } from './sjis-encode.js?v=v14';
+import { createStoreZip } from './zip-store.js?v=v14';
 
 const $ = (id) => document.getElementById(id);
+// Version display (user request, 2026-12-23): the current edition
+// is always visible next to the title, from the single constant in
+// src/version.js (the same string the flat build uses for ?v=).
+const appVersionEl = $('appVersion');
+if (appVersionEl) appVersionEl.textContent = APP_VERSION;
+// Pop-out editor mode: this same page, opened as
+// index.html?editor=popup by the main page's 「別窓で開く」,
+// boots as an editor-only window whose text syncs with the main
+// page over BroadcastChannel (src/editor-sync.js). Playback is
+// disabled in this mode (the playback section is hidden by the
+// body.popupEditor CSS in index.html, and loadAndPlay is guarded).
+const IS_POPUP = new URLSearchParams(location.search).get('editor') === 'popup';
+if (IS_POPUP) {
+  document.body.classList.add('popupEditor');
+  document.title = 'MMLエディタ — WEB版MMLDRV';
+}
 let ctx = null, node = null, gainNode = null;
 let current = null; // { name, source, song, built, sampleData, missing, status, totalSec }
 const sampleStore = new Map(); // lowercase name -> { name, data: ArrayBuffer }
@@ -171,10 +188,10 @@ function secToTick(song, sec) {
 // composing (committed text appears normally). MML input is almost
 // entirely ASCII, so this is acceptable for v1.
 const ta = $('mmlText');
-// Cached editor element references. getElementById would stop
-// finding these once the editor block (#editorDock) is moved into
-// the pop-out window's document, so every hot path below uses the
-// cached nodes (they stay the same objects across documents).
+// Cached editor element references (kept from the v12/v13
+// DOM-adoption era; the v14 pop-out is a separate page instance
+// and nothing moves any more, but the cached nodes keep the hot
+// paths below uniform between the main page and the pop-out).
 const editorEl = $('editor');
 const gutterEl = $('gutter');
 const gutterInnerEl = $('gutterInner');
@@ -185,6 +202,7 @@ let edCaretLine = 1;
 let edErrorLine = null;       // 1-based line of a thrown compile error
 let edIssueLines = new Set(); // 1-based lines from diagnostics.lineIssues
 let edRenderQueued = false;
+let editorSync = null; // BroadcastChannel sync (set up further down)
 const escHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 function applyEditorMarks() {
@@ -257,6 +275,8 @@ ta.addEventListener('input', () => {
   searchIndex = -1;
   if (findPanelEl.style.display !== 'none') refreshSearchCount();
   queueRenderEditor();
+  // Mirror the edit to the other window (main <-> pop-out editor).
+  if (editorSync) editorSync.notifyEdit(ta.value, { fileName: editorFileName, encoding: editorEncoding });
 });
 for (const ev of ['keyup', 'click', 'select']) ta.addEventListener(ev, () => {
   const ln = ta.value.slice(0, ta.selectionStart).split('\n').length;
@@ -296,7 +316,12 @@ function loadFromEditor() {
   loadMMLText(text, editorFileName || '貼り付けMML', 'paste');
   return !!current;
 }
-function loadAndPlay() { if (loadFromEditor()) $('play').click(); }
+function loadAndPlay() {
+  // The pop-out editor is edit-only: Ctrl+Enter loads (compiles)
+  // there but never starts playback in the pop-out window.
+  if (IS_POPUP) { loadFromEditor(); return; }
+  if (loadFromEditor()) $('play').click();
+}
 
 // ---------- editor find / replace (2026-12-23) ----------
 // Modelled on the search / replace dialogs of the mmldrv2 bundled
@@ -304,9 +329,8 @@ function loadAndPlay() { if (loadFromEditor()) $('play').click(); }
 // the options 大文字/小文字を区別・単語の検索・正規表現. The
 // matching logic itself is pure and lives in src/editor-search.js
 // (あいまい検索 from the genuine dialog is not implemented).
-// All panel elements are cached: the panel lives inside
-// #editorDock and moves with it into the pop-out window, where
-// getElementById on the main document would no longer find them.
+// All panel elements are cached at startup (see the note at the
+// editor block above).
 const findPanelEl = $('findPanel');
 const findInputEl = $('findInput');
 const replaceRowEl = $('replaceRow');
@@ -441,63 +465,96 @@ $('replaceAll').addEventListener('click', () => {
   replaceMsgEl.textContent = `${r.count} 件置換しました`;
 });
 
-// ---------- pop-out editor window (2026-12-23; v13 fix) ----------
-// 「別窓で開く」 moves the whole editor block (#editorDock: font
-// row + find panel + editor) into a popup window's document. There
-// is exactly ONE editor instance — the same textarea node lives in
-// whichever document hosts the dock — so editing in either window
-// is inherently in sync (no message passing, no conflicts; the
-// "other side" is the same DOM). Styles are cloned from the main
-// document plus a small pop-out-only sheet that stretches the
-// editor to fill the window. Closing the popup (or the
-// エディタをこの画面に戻す button) moves the dock back next to
-// the placeholder and the main page returns to its normal layout.
-// The open/close state machine lives in src/editor-popout.js:
-// v12's inline version could not reopen after a ×-close because
-// every open reused the same window name and the returned window
-// was never checked (see that file's header for the full analysis).
-const editorDockEl = $('editorDock');
-const editorPlaceholderEl = $('editorPlaceholder');
-const popoutBtn = $('popoutEditor');
-const POPOUT_CSS = `
-html,body{height:100%}
-body{margin:0;padding:10px;background:#14161f;color:#eef;font-family:system-ui,sans-serif}
-#editorDock{display:flex;flex-direction:column;height:100%}
-#editorDock #editor{flex:1 1 auto;height:auto;min-height:0}
-`;
-const editorPopout = createEditorPopout({
-  openWindow: (name) => window.open('', name, 'width=1100,height=750,menubar=no,toolbar=no'),
-  dockEl: editorDockEl,
-  placeholderEl: editorPlaceholderEl,
-  popoutBtn,
-  decorateWindow: (w) => {
-    const d = w.document;
-    d.title = 'MMLエディタ — WEB版MMLDRV';
-    const style = d.createElement('style');
-    style.textContent = [...document.querySelectorAll('style')].map(s => s.textContent).join('\n') + POPOUT_CSS;
-    d.head.appendChild(style);
-    w.addEventListener('resize', syncEditorScroll);
-  },
-  onOpened: () => {
-    requestAnimationFrame(() => { renderEditor(); ta.focus(); });
-    log('ℹ エディタを別窓で開きました');
-  },
-  onDocked: () => { requestAnimationFrame(() => { renderEditor(); }); },
-  onBlocked: () => {
+// ---------- pop-out editor window (2026-12-23; v14 redesign) ---
+// 「別窓で開く」 opens THIS page again with ?editor=popup: the
+// pop-out is a separate page instance booted in editor-only mode
+// (body.popupEditor CSS hides everything but the editor section
+// and stretches the editor to fill the window; playback is off).
+// The two instances sync their editor text over a
+// BroadcastChannel (src/editor-sync.js): edits on either side
+// appear on the other immediately, the file name/encoding travel
+// with the text, and closing the pop-out cannot affect the main
+// page at all — no DOM is moved, no placeholder, no restore path.
+//
+// Why the redesign: the v12/v13 design moved #editorDock into the
+// popup's document and back. On the real browser (v13, publicly
+// hosted) the first open worked and the dock returned on ×-close,
+// but the second click then produced NO effect whatsoever — no
+// popup, no placeholder switch, no log line — even though every
+// branch of the v13 state machine either moves the dock or logs,
+// and its state was provably reset (the dock only comes back via
+// the reset path). The click therefore never reached the state
+// machine: the trigger button and its listener lived inside the
+// very subtree being adopted across documents. See WORKLOG
+// (2026-12-23, v14) for the full post-mortem. This design removes
+// the whole class: the button never leaves the main document,
+// opening is a single window.open in the click handler, and EVERY
+// outcome (opened / blocked / exception) is reported in the log
+// and the status line — silence is not a possible result.
+function applyRemoteEditorState(s) {
+  // Another window's edit arrived. Apply it WITHOUT dispatching
+  // 'input' (programmatic value sets do not fire one anyway), so
+  // no echo is generated; src/editor-sync.js dedupes as a second
+  // line of defence. Compile marks clear exactly as for a local
+  // edit, since positions may have shifted.
+  if (s.fileName !== undefined && s.fileName !== editorFileName) {
+    editorFileName = s.fileName;
+    if (s.encoding) editorEncoding = s.encoding;
+    renderEditorFileName();
+  }
+  if (s.text === ta.value) return;
+  const caret = Math.min(ta.selectionStart, s.text.length);
+  ta.value = s.text;
+  try { ta.setSelectionRange(caret, caret); } catch { /* popup not focused etc. */ }
+  if (edErrorLine !== null || edIssueLines.size) { edErrorLine = null; edIssueLines = new Set(); }
+  searchIndex = -1;
+  if (findPanelEl.style.display !== 'none') refreshSearchCount();
+  renderEditor();
+}
+try {
+  if (typeof BroadcastChannel !== 'undefined') {
+    const bc = new BroadcastChannel(editorChannelName(APP_VERSION));
+    editorSync = createEditorSync({
+      channel: bc,
+      clientId: `${IS_POPUP ? 'popup' : 'main'}:${Math.random().toString(36).slice(2)}`,
+      initiallySynced: !IS_POPUP,
+      getState: () => ({ text: ta.value, fileName: editorFileName, encoding: editorEncoding }),
+      onRemoteState: applyRemoteEditorState,
+    });
+    if (IS_POPUP) {
+      editorSync.requestState();
+      // No main page answered (pop-out URL opened directly):
+      // become authoritative after a grace period so edits can
+      // still be broadcast to any later peer.
+      setTimeout(() => { if (editorSync) editorSync.markSynced(); }, 1500);
+      log('ℹ エディタ専用モードで開きました（メイン画面と編集内容を同期します。再生はメイン画面でどうぞ）');
+    }
+  } else if (IS_POPUP) {
+    log('⚠ このブラウザでは別窓との同期（BroadcastChannel）が使えないため、編集は同期されません');
+  }
+} catch (e) {
+  editorSync = null;
+  log('⚠ 別窓との同期を開始できませんでした: ' + e.message);
+}
+$('popoutEditor').addEventListener('click', () => {
+  if (IS_POPUP) return; // hidden in pop-out mode; never nest
+  let w = null;
+  try {
+    const url = new URL(location.href);
+    url.search = '?editor=popup';
+    // Directly inside the user gesture, fresh '_blank' target on
+    // every click: no named-window reuse, no state to go stale.
+    w = window.open(url.href, '_blank', 'width=1100,height=750');
+  } catch { w = null; }
+  if (w) {
+    log('ℹ エディタを別窓で開きました（編集内容はメイン画面と双方向に同期されます）');
+    $('status').textContent = 'エディタを別窓で開きました';
+    try { w.focus(); } catch { /* best effort */ }
+  } else {
     log('⚠ 別窓を開けませんでした（ポップアップがブロックされた可能性があります）');
     $('status').textContent = '別窓を開けませんでした';
-  },
-  onDead: () => {
-    log('⚠ 別窓を開けませんでした（閉じた別窓の再利用に失敗しました。もう一度お試しください）');
-    $('status').textContent = '別窓を開けませんでした';
-  },
-  onError: () => {
-    log('⚠ 別窓の準備に失敗したため、エディタをこの画面に戻しました');
-    $('status').textContent = '別窓を開けませんでした';
-  },
+  }
 });
-popoutBtn.addEventListener('click', () => editorPopout.open());
-$('popinEditor').addEventListener('click', () => editorPopout.close());
 
 // ---------- diagnostics / info rendering ----------
 // Store keys of the samples the CURRENT song actually uses
@@ -697,6 +754,7 @@ async function loadMmlFile(f) {
   renderEditorFileName();
   ta.value = text;
   renderEditor();
+  if (editorSync) editorSync.notifyEdit(text, { fileName: editorFileName, encoding: editorEncoding });
   loadMMLText(text, f.name, 'file');
   if (encoding === 'utf-8')
     log(`ℹ ${f.name} は UTF-8 として読み込みました（ダウンロード時は Shift_JIS に変換されます）`);
@@ -716,6 +774,7 @@ $('loadDemo').addEventListener('click', async () => {
     renderEditorFileName();
     ta.value = text;
     renderEditor();
+    if (editorSync) editorSync.notifyEdit(text, { fileName: editorFileName, encoding: editorEncoding });
     loadMMLText(text, 'デモMML', 'paste');
   } catch (e) {
     log('⚠ デモ読込失敗: ' + e.message);
@@ -788,7 +847,7 @@ $('downloadBundle').addEventListener('click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v13');
+  await ctx.audioWorklet.addModule('worklet.js?v=v14');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -817,11 +876,11 @@ $('play').addEventListener('click', async () => {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v13')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v14')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v13')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v14')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -849,4 +908,4 @@ $('stop').addEventListener('click', () => {
 $('vol').addEventListener('input', () => { if (gainNode) gainNode.gain.value = $('vol').value / 100; });
 
 renderEditor();
-loadPresets();
+if (!IS_POPUP) loadPresets(); // the pop-out is editor-only: no presets/playback

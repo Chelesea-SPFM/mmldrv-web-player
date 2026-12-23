@@ -1,0 +1,13 @@
+// Single source of truth for the player version (2026-12-23, v14).
+//
+// The version string is shown on the page next to the title (the
+// #appVersion span in index.html, filled in by app.js from this
+// constant) so the user can always tell which edition is actually
+// running — after the v4/v5/v6 cache-mix incidents and the v9
+// stale-dist incident, "which version am I looking at?" must be
+// answerable from the screen itself. The flat package's cache-bust
+// query (?v=<version> on every module reference, applied by
+// tools/build-public-flat.mjs) MUST use this same string; the
+// build is invoked with it and tools/verify-public-flat.mjs checks
+// that the shipped version.js and the ?v= query agree.
+export const APP_VERSION = 'v14';

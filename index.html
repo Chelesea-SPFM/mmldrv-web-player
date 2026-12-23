@@ -42,13 +42,26 @@ a{color:#8fd0ff}
 #mmlText::selection{background:rgb(40,80,140);color:transparent}
 #mmlText::placeholder{color:#667}
 .fsBtn.on{background:var(--accent);color:#20101a;font-weight:700}
-/* ---- find / replace panel + pop-out editor (2026-12-23) ----
+/* ---- find / replace panel (2026-12-23) ----
    Modelled on the search / replace dialogs of the mmldrv2 bundled
    editor (上検索 Shift+F3 / 下検索 F3 / 全置換, options 大文字/
    小文字を区別・単語の検索・正規表現; あいまい検索 is not
-   implemented). The panel lives inside #editorDock together with
-   the font-size row and #editor, so the whole block can move into
-   a pop-out window as one unit (src/app.js openEditorWindow). */
+   implemented). */
+/* ---- pop-out editor mode (2026-12-23, v14) ----
+   「別窓で開く」 opens this same page with ?editor=popup; that
+   instance gets body.popupEditor and shows ONLY the editor
+   section, stretched to fill the window. Text sync with the main
+   page runs over BroadcastChannel (src/editor-sync.js); no DOM
+   ever moves between windows (the v12/v13 adoption design was
+   abandoned — see WORKLOG 2026-12-23 v14). */
+body.popupEditor{padding:10px}
+body.popupEditor main{max-width:none;display:flex;flex-direction:column;height:calc(100vh - 20px)}
+body.popupEditor main>h1,body.popupEditor main>p.note{display:none}
+body.popupEditor main>section{display:none}
+body.popupEditor #editorSection{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;margin:0}
+body.popupEditor #editorDock{display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
+body.popupEditor #editor{flex:1 1 auto;height:auto;min-height:0}
+body.popupEditor #popoutEditor{display:none}
 #findPanel{background:#0d0f16;border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:0 0 8px;font-family:"MS Gothic","ＭＳ ゴシック",ui-monospace,Menlo,Consolas,monospace}
 .findRow{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:3px 0}
 #findPanel button{font-size:13px;padding:5px 12px;margin:0}
@@ -56,7 +69,6 @@ a{color:#8fd0ff}
 #findPanel label{font-size:13.5px}
 .findOpts label{color:var(--sub);display:flex;align-items:center;gap:4px}
 #findCount{display:inline-block;min-width:120px}
-#editorPlaceholder{border:2px dashed var(--line);border-radius:10px;padding:16px;text-align:center;color:var(--sub)}
 input[type=file]{margin:6px 0}
 select{background:#12141d;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
 #dropZone{border:2px dashed var(--line);border-radius:10px;padding:16px;text-align:center;color:var(--sub);font-size:14px}
@@ -83,7 +95,7 @@ input[type=range]{accent-color:var(--accent)}
 .mgain-val{flex:0 0 76px;font-family:ui-monospace,monospace}
 #resetGains{font-size:13px;padding:6px 14px}
 </style></head><body><main>
-<h1>🎵 WEB版MMLDRV</h1>
+<h1>🎵 WEB版MMLDRV <span id="appVersion" class="note" style="font-size:14px"></span></h1>
 <p class="note">mmldrv2 のMMLをブラウザだけで再生するプレイヤーです。YM2151 / YM2608 / SPW(SPPCM) の複数モジュールを同時再生します（FMコアは純正相当の fmgen WASM が既定）。MMLを貼り付けてエディタで編集し、そのまま再生できます。まずは「デモを読み込む」で試せます。</p>
 
 <section id="presetSection" style="display:none">
@@ -92,7 +104,7 @@ input[type=range]{accent-color:var(--accent)}
 <p class="note">プリセットは検証済みのバランス調整（docs/BALANCE.md）で鳴ります。自分で貼り付けたMMLは調整なし（等倍）で鳴ります。</p>
 </section>
 
-<section>
+<section id="editorSection">
 <h2>MMLを読み込む</h2>
 <div id="editorDock">
 <div class="row" style="margin-bottom:8px">
@@ -132,10 +144,6 @@ input[type=range]{accent-color:var(--accent)}
 <textarea id="mmlText" wrap="off" spellcheck="false" placeholder="ここにMMLテキストを貼り付けて「読み込む」を押してください（文字コードはUTF-8前提。Shift_JISのファイルは下のファイル選択からどうぞ）"></textarea>
 </div>
 </div>
-</div>
-<div id="editorPlaceholder" style="display:none">
-<p class="note">エディタは別窓で開いています（編集内容はそのまま共有されています）。</p>
-<button id="popinEditor">エディタをこの画面に戻す</button>
 </div>
 <div class="row" style="margin-top:8px">
 <button id="loadText">読み込む</button>
@@ -197,5 +205,5 @@ FM音源コア「ymfm」は Aaron Giles 氏作です（BSD 3-Clause License、<a
 
 <p class="note">このページは静的ホスティング（GitHub Pages 等）で動作します。AudioWorklet のため http(s) での配信が必要です（file:// では動きません）。ローカルで試す場合は、このフォルダで <code>python3 -m http.server 8765</code> を起動し、Chromeで <code>http://127.0.0.1:8765/</code> を開いてください。</p>
 </main>
-<script type="module" src="app.js?v=v13"></script>
+<script type="module" src="app.js?v=v14"></script>
 </body></html>
