@@ -42,6 +42,21 @@ a{color:#8fd0ff}
 #mmlText::selection{background:rgb(40,80,140);color:transparent}
 #mmlText::placeholder{color:#667}
 .fsBtn.on{background:var(--accent);color:#20101a;font-weight:700}
+/* ---- find / replace panel + pop-out editor (2026-12-23) ----
+   Modelled on the search / replace dialogs of the mmldrv2 bundled
+   editor (上検索 Shift+F3 / 下検索 F3 / 全置換, options 大文字/
+   小文字を区別・単語の検索・正規表現; あいまい検索 is not
+   implemented). The panel lives inside #editorDock together with
+   the font-size row and #editor, so the whole block can move into
+   a pop-out window as one unit (src/app.js openEditorWindow). */
+#findPanel{background:#0d0f16;border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:0 0 8px;font-family:"MS Gothic","ＭＳ ゴシック",ui-monospace,Menlo,Consolas,monospace}
+.findRow{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:3px 0}
+#findPanel button{font-size:13px;padding:5px 12px;margin:0}
+#findPanel input[type=text]{background:#12141d;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font-family:inherit;font-size:13.5px}
+#findPanel label{font-size:13.5px}
+.findOpts label{color:var(--sub);display:flex;align-items:center;gap:4px}
+#findCount{display:inline-block;min-width:120px}
+#editorPlaceholder{border:2px dashed var(--line);border-radius:10px;padding:16px;text-align:center;color:var(--sub)}
 input[type=file]{margin:6px 0}
 select{background:#12141d;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
 #dropZone{border:2px dashed var(--line);border-radius:10px;padding:16px;text-align:center;color:var(--sub);font-size:14px}
@@ -79,12 +94,36 @@ input[type=range]{accent-color:var(--accent)}
 
 <section>
 <h2>MMLを読み込む</h2>
+<div id="editorDock">
 <div class="row" style="margin-bottom:8px">
 <span class="note">文字サイズ:</span>
 <button class="fsBtn" data-fs="12">小</button>
 <button class="fsBtn on" data-fs="14">中</button>
 <button class="fsBtn" data-fs="16">大</button>
-<span class="note">Ctrl+Enter: 読み込んで再生 ／ Tab: タブ挿入（幅4）／ 色分け・行番号は純正mmldrv2付属エディタ準拠</span>
+<button id="openFind">検索 (Ctrl+F)</button>
+<button id="openReplace">置換 (Ctrl+H)</button>
+<button id="popoutEditor">別窓で開く</button>
+<span class="note">Ctrl+Enter: 読み込んで再生 ／ Tab: タブ挿入（幅4）／ F3: 次を検索・Shift+F3: 前を検索 ／ 色分け・行番号は純正mmldrv2付属エディタ準拠</span>
+</div>
+<div id="findPanel" style="display:none">
+<div class="findRow">
+<label>検索 <input type="text" id="findInput" size="28"></label>
+<button id="findPrev">上検索 (Shift+F3)</button>
+<button id="findNext">下検索 (F3)</button>
+<span id="findCount"></span>
+<button id="findClose">閉じる (Esc)</button>
+</div>
+<div class="findRow" id="replaceRow" style="display:none">
+<label>置換 <input type="text" id="replaceInput" size="28"></label>
+<button id="replaceOne">置換して次へ</button>
+<button id="replaceAll">全置換</button>
+<span id="replaceMsg"></span>
+</div>
+<div class="findRow findOpts">
+<label><input type="checkbox" id="findCase"> 大文字/小文字を区別</label>
+<label><input type="checkbox" id="findWord"> 単語の検索</label>
+<label><input type="checkbox" id="findRegex"> 正規表現</label>
+</div>
 </div>
 <div id="editor">
 <div id="gutter"><div id="gutterInner"></div></div>
@@ -92,6 +131,11 @@ input[type=range]{accent-color:var(--accent)}
 <pre id="backdrop" aria-hidden="true"><code id="backdropCode"></code></pre>
 <textarea id="mmlText" wrap="off" spellcheck="false" placeholder="ここにMMLテキストを貼り付けて「読み込む」を押してください（文字コードはUTF-8前提。Shift_JISのファイルは下のファイル選択からどうぞ）"></textarea>
 </div>
+</div>
+</div>
+<div id="editorPlaceholder" style="display:none">
+<p class="note">エディタは別窓で開いています（編集内容はそのまま共有されています）。</p>
+<button id="popinEditor">エディタをこの画面に戻す</button>
 </div>
 <div class="row" style="margin-top:8px">
 <button id="loadText">読み込む</button>
@@ -153,5 +197,5 @@ FM音源コア「ymfm」は Aaron Giles 氏作です（BSD 3-Clause License、<a
 
 <p class="note">このページは静的ホスティング（GitHub Pages 等）で動作します。AudioWorklet のため http(s) での配信が必要です（file:// では動きません）。ローカルで試す場合は、このフォルダで <code>python3 -m http.server 8765</code> を起動し、Chromeで <code>http://127.0.0.1:8765/</code> を開いてください。</p>
 </main>
-<script type="module" src="app.js?v=v11"></script>
+<script type="module" src="app.js?v=v12"></script>
 </body></html>

@@ -14,13 +14,14 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v11';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v11';
-import { highlightText } from './editor-highlight.js?v=v11';
-import { mixGainsFor } from './mix-gains.js?v=v11';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v11';
-import { encodeSjis } from './sjis-encode.js?v=v11';
-import { createStoreZip } from './zip-store.js?v=v11';
+import { tickToSec } from './compiler.js?v=v12';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v12';
+import { highlightText } from './editor-highlight.js?v=v12';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v12';
+import { mixGainsFor } from './mix-gains.js?v=v12';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v12';
+import { encodeSjis } from './sjis-encode.js?v=v12';
+import { createStoreZip } from './zip-store.js?v=v12';
 
 const $ = (id) => document.getElementById(id);
 let ctx = null, node = null, gainNode = null;
@@ -169,6 +170,14 @@ function secToTick(song, sec) {
 // composing (committed text appears normally). MML input is almost
 // entirely ASCII, so this is acceptable for v1.
 const ta = $('mmlText');
+// Cached editor element references. getElementById would stop
+// finding these once the editor block (#editorDock) is moved into
+// the pop-out window's document, so every hot path below uses the
+// cached nodes (they stay the same objects across documents).
+const editorEl = $('editor');
+const gutterEl = $('gutter');
+const gutterInnerEl = $('gutterInner');
+const backdropCodeEl = $('backdropCode');
 let edFontPx = 14; // matches --edfs default in index.html
 let edLines = [], edNums = [];
 let edCaretLine = 1;
@@ -191,19 +200,19 @@ function applyEditorMarks() {
   });
 }
 function syncEditorScroll() {
-  $('backdropCode').style.transform = `translate(${-ta.scrollLeft}px, ${-ta.scrollTop}px)`;
-  $('gutterInner').style.transform = `translateY(${-ta.scrollTop}px)`;
+  backdropCodeEl.style.transform = `translate(${-ta.scrollLeft}px, ${-ta.scrollTop}px)`;
+  gutterInnerEl.style.transform = `translateY(${-ta.scrollTop}px)`;
 }
 function renderEditor() {
   const lines = ta.value.split('\n');
   const hl = highlightText(ta.value);
-  $('gutterInner').innerHTML = lines.map((_, i) => `<div class="gnum">${i + 1}</div>`).join('');
-  $('backdropCode').innerHTML = hl.map(segs =>
+  gutterInnerEl.innerHTML = lines.map((_, i) => `<div class="gnum">${i + 1}</div>`).join('');
+  backdropCodeEl.innerHTML = hl.map(segs =>
     '<div class="bl">' + segs.map(s => s.cls ? `<span class="tk-${s.cls}">${escHtml(s.text)}</span>` : escHtml(s.text)).join('') + '</div>'
   ).join('');
-  edLines = [...$('backdropCode').children];
-  edNums = [...$('gutterInner').children];
-  $('gutter').style.width = `calc(${String(lines.length).length}ch + 26px)`;
+  edLines = [...backdropCodeEl.children];
+  edNums = [...gutterInnerEl.children];
+  gutterEl.style.width = `calc(${String(lines.length).length}ch + 26px)`;
   edCaretLine = ta.value.slice(0, ta.selectionStart).split('\n').length;
   applyEditorMarks();
   syncEditorScroll();
@@ -243,6 +252,9 @@ ta.addEventListener('scroll', syncEditorScroll);
 ta.addEventListener('input', () => {
   // Editing invalidates compile-time marks (positions may shift).
   if (edErrorLine !== null || edIssueLines.size) { edErrorLine = null; edIssueLines = new Set(); }
+  // ...and any find/replace match positions.
+  searchIndex = -1;
+  if (findPanelEl.style.display !== 'none') refreshSearchCount();
   queueRenderEditor();
 });
 for (const ev of ['keyup', 'click', 'select']) ta.addEventListener(ev, () => {
@@ -258,11 +270,23 @@ ta.addEventListener('keydown', (e) => {
   } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
     loadAndPlay();
+  } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'f' || e.key === 'F')) {
+    e.preventDefault();
+    openFindPanel(false);
+  } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'h' || e.key === 'H')) {
+    e.preventDefault();
+    openFindPanel(true);
+  } else if (e.key === 'F3' && findPanelEl.style.display !== 'none') {
+    e.preventDefault();
+    doFind(e.shiftKey ? -1 : 1);
+  } else if (e.key === 'Escape' && findPanelEl.style.display !== 'none') {
+    e.preventDefault();
+    closeFindPanel();
   }
 });
 document.querySelectorAll('.fsBtn').forEach(b => b.addEventListener('click', () => {
   edFontPx = +b.dataset.fs;
-  $('editor').style.setProperty('--edfs', edFontPx + 'px');
+  editorEl.style.setProperty('--edfs', edFontPx + 'px');
   document.querySelectorAll('.fsBtn').forEach(x => x.classList.toggle('on', x === b));
 }));
 function loadFromEditor() {
@@ -272,6 +296,206 @@ function loadFromEditor() {
   return !!current;
 }
 function loadAndPlay() { if (loadFromEditor()) $('play').click(); }
+
+// ---------- editor find / replace (2026-12-23) ----------
+// Modelled on the search / replace dialogs of the mmldrv2 bundled
+// editor: 下検索 F3 / 上検索 Shift+F3, 置換して次へ, 全置換, and
+// the options 大文字/小文字を区別・単語の検索・正規表現. The
+// matching logic itself is pure and lives in src/editor-search.js
+// (あいまい検索 from the genuine dialog is not implemented).
+// All panel elements are cached: the panel lives inside
+// #editorDock and moves with it into the pop-out window, where
+// getElementById on the main document would no longer find them.
+const findPanelEl = $('findPanel');
+const findInputEl = $('findInput');
+const replaceRowEl = $('replaceRow');
+const replaceInputEl = $('replaceInput');
+const findCountEl = $('findCount');
+const replaceMsgEl = $('replaceMsg');
+const findCaseEl = $('findCase');
+const findWordEl = $('findWord');
+const findRegexEl = $('findRegex');
+let searchMatches = [];
+let searchIndex = -1; // index into searchMatches of the selected match
+let searchError = null;
+
+function searchOpts() {
+  return {
+    caseSensitive: findCaseEl.checked,
+    wholeWord: findWordEl.checked,
+    regex: findRegexEl.checked,
+  };
+}
+function refreshSearchMatches() {
+  const r = findAllMatches(ta.value, findInputEl.value, searchOpts());
+  searchMatches = r.matches;
+  searchError = r.error;
+  if (searchIndex >= searchMatches.length) searchIndex = -1;
+}
+function refreshSearchCount() {
+  refreshSearchMatches();
+  if (searchError) {
+    findCountEl.textContent = `⚠ 正規表現エラー: ${searchError}`;
+    return;
+  }
+  if (!findInputEl.value) { findCountEl.textContent = ''; return; }
+  if (!searchMatches.length) { findCountEl.textContent = '見つかりません'; return; }
+  findCountEl.textContent = searchIndex >= 0
+    ? `${searchIndex + 1} / ${searchMatches.length} 件`
+    : `${searchMatches.length} 件`;
+}
+// Select match i in the textarea and scroll it into view; the
+// backdrop caret-line underline follows the selection start.
+function selectSearchMatch(i) {
+  if (i < 0 || i >= searchMatches.length) return;
+  searchIndex = i;
+  const m = searchMatches[i];
+  ta.focus();
+  ta.setSelectionRange(m.start, m.end);
+  const lh = edFontPx * 1.5;
+  const line = ta.value.slice(0, m.start).split('\n').length; // 1-based
+  const firstVisible = Math.floor(ta.scrollTop / lh) + 1;
+  const visibleLines = Math.max(1, Math.floor(ta.clientHeight / lh));
+  if (line < firstVisible + 1 || line > firstVisible + visibleLines - 2)
+    ta.scrollTop = Math.max(0, (line - 3) * lh);
+  edCaretLine = line;
+  applyEditorMarks();
+  syncEditorScroll();
+  refreshSearchCount();
+}
+function doFind(dir) {
+  refreshSearchMatches();
+  if (searchError || !searchMatches.length) { refreshSearchCount(); return; }
+  const pick = dir >= 0
+    ? pickNextIndex(searchMatches, ta.selectionStart, ta.selectionEnd)
+    : pickPrevIndex(searchMatches, ta.selectionStart, ta.selectionEnd);
+  if (pick.index >= 0) selectSearchMatch(pick.index);
+}
+function openFindPanel(withReplace) {
+  findPanelEl.style.display = '';
+  replaceRowEl.style.display = withReplace ? '' : 'none';
+  replaceMsgEl.textContent = '';
+  // Prefill from the current selection (single-line only), like the
+  // genuine dialog does.
+  const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+  if (sel && !sel.includes('\n')) findInputEl.value = sel;
+  searchIndex = -1;
+  refreshSearchCount();
+  if (withReplace) replaceInputEl.focus();
+  else { findInputEl.focus(); findInputEl.select(); }
+}
+function closeFindPanel() {
+  findPanelEl.style.display = 'none';
+  ta.focus();
+}
+$('openFind').addEventListener('click', () => openFindPanel(false));
+$('openReplace').addEventListener('click', () => openFindPanel(true));
+$('findClose').addEventListener('click', closeFindPanel);
+$('findNext').addEventListener('click', () => doFind(1));
+$('findPrev').addEventListener('click', () => doFind(-1));
+findInputEl.addEventListener('input', () => { searchIndex = -1; refreshSearchCount(); });
+for (const el of [findCaseEl, findWordEl, findRegexEl])
+  el.addEventListener('change', () => { searchIndex = -1; refreshSearchCount(); });
+for (const el of [findInputEl, replaceInputEl]) {
+  el.addEventListener('keydown', (e) => {
+    if (e.key === 'F3') { e.preventDefault(); doFind(e.shiftKey ? -1 : 1); }
+    else if (e.key === 'Enter' && el === findInputEl) { e.preventDefault(); doFind(e.shiftKey ? -1 : 1); }
+    else if (e.key === 'Escape') { e.preventDefault(); closeFindPanel(); }
+    else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'h' || e.key === 'H')) { e.preventDefault(); openFindPanel(true); }
+    else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'f' || e.key === 'F')) { e.preventDefault(); openFindPanel(false); }
+  });
+}
+// 置換して次へ: replace the current match when the selection is
+// exactly one, then jump to the following match; otherwise just
+// jump to the next match (genuine dialog behaviour).
+$('replaceOne').addEventListener('click', () => {
+  refreshSearchMatches();
+  if (searchError) { refreshSearchCount(); return; }
+  const cur = searchMatches.findIndex(m => m.start === ta.selectionStart && m.end === ta.selectionEnd);
+  if (cur < 0) { doFind(1); return; }
+  const m = searchMatches[cur];
+  const rep = expandReplacement(replaceInputEl.value, m, ta.value);
+  ta.setRangeText(rep, m.start, m.end, 'end');
+  ta.dispatchEvent(new Event('input', { bubbles: true })); // same invalidation path as typing
+  replaceMsgEl.textContent = '1 件置換しました';
+  refreshSearchMatches();
+  const pick = pickNextIndex(searchMatches, m.start + rep.length, m.start + rep.length);
+  if (pick.index >= 0) selectSearchMatch(pick.index);
+  else refreshSearchCount();
+});
+// 全置換: whole-text replace; the editor content changes through
+// the same 'input' invalidation path as a manual edit, so compile
+// marks clear and a reload (読み込む) is needed, exactly like any
+// other unsaved edit.
+$('replaceAll').addEventListener('click', () => {
+  const r = replaceAllText(ta.value, findInputEl.value, replaceInputEl.value, searchOpts());
+  if (r.error) { findCountEl.textContent = `⚠ 正規表現エラー: ${r.error}`; return; }
+  if (!r.count) { replaceMsgEl.textContent = '置換対象が見つかりません'; return; }
+  const caret = Math.min(ta.selectionStart, r.text.length);
+  ta.value = r.text;
+  ta.setSelectionRange(caret, caret);
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+  searchIndex = -1;
+  refreshSearchCount();
+  replaceMsgEl.textContent = `${r.count} 件置換しました`;
+});
+
+// ---------- pop-out editor window (2026-12-23) ----------
+// 「別窓で開く」 moves the whole editor block (#editorDock: font
+// row + find panel + editor) into a popup window's document. There
+// is exactly ONE editor instance — the same textarea node lives in
+// whichever document hosts the dock — so editing in either window
+// is inherently in sync (no message passing, no conflicts; the
+// "other side" is the same DOM). Styles are cloned from the main
+// document plus a small pop-out-only sheet that stretches the
+// editor to fill the window. Closing the popup (or the
+// エディタをこの画面に戻す button) moves the dock back next to
+// the placeholder and the main page returns to its normal layout.
+const editorDockEl = $('editorDock');
+const editorPlaceholderEl = $('editorPlaceholder');
+const popoutBtn = $('popoutEditor');
+let editorWin = null;
+let editorWinPoll = null;
+const POPOUT_CSS = `
+html,body{height:100%}
+body{margin:0;padding:10px;background:#14161f;color:#eef;font-family:system-ui,sans-serif}
+#editorDock{display:flex;flex-direction:column;height:100%}
+#editorDock #editor{flex:1 1 auto;height:auto;min-height:0}
+`;
+function openEditorWindow() {
+  if (editorWin && !editorWin.closed) { editorWin.focus(); return; }
+  editorWin = window.open('', 'mmldrvEditorWindow', 'width=1100,height=750,menubar=no,toolbar=no');
+  if (!editorWin) {
+    log('⚠ 別窓を開けませんでした（ポップアップがブロックされた可能性があります）');
+    $('status').textContent = '別窓を開けませんでした';
+    return;
+  }
+  const d = editorWin.document;
+  d.title = 'MMLエディタ — WEB版MMLDRV';
+  const style = d.createElement('style');
+  style.textContent = [...document.querySelectorAll('style')].map(s => s.textContent).join('\n') + POPOUT_CSS;
+  d.head.appendChild(style);
+  popoutBtn.disabled = true;
+  d.body.appendChild(editorDockEl); // adoptNode: same nodes, new document
+  editorPlaceholderEl.style.display = '';
+  requestAnimationFrame(() => { renderEditor(); ta.focus(); });
+  editorWin.addEventListener('resize', syncEditorScroll);
+  editorWinPoll = setInterval(() => {
+    if (!editorWin || editorWin.closed) dockEditorBack();
+  }, 400);
+  log('ℹ エディタを別窓で開きました');
+}
+function dockEditorBack() {
+  if (editorWinPoll) { clearInterval(editorWinPoll); editorWinPoll = null; }
+  if (editorWin && !editorWin.closed) editorWin.close();
+  editorWin = null;
+  editorPlaceholderEl.parentNode.insertBefore(editorDockEl, editorPlaceholderEl);
+  editorPlaceholderEl.style.display = 'none';
+  popoutBtn.disabled = false;
+  requestAnimationFrame(() => { renderEditor(); });
+}
+popoutBtn.addEventListener('click', openEditorWindow);
+$('popinEditor').addEventListener('click', dockEditorBack);
 
 // ---------- diagnostics / info rendering ----------
 // Store keys of the samples the CURRENT song actually uses
@@ -511,7 +735,7 @@ for (const ev of ['dragleave', 'drop']) dz.addEventListener(ev, (e) => { e.preve
 dz.addEventListener('drop', async (e) => { await loadFiles([...e.dataTransfer.files]); });
 // The editor pane itself is a drop target too (developer request,
 // 2026-12-22): dropping an .mml on the editor loads it there.
-const edPane = $('editor');
+const edPane = editorEl;
 for (const ev of ['dragenter', 'dragover']) edPane.addEventListener(ev, (e) => { e.preventDefault(); edPane.classList.add('over'); });
 for (const ev of ['dragleave', 'drop']) edPane.addEventListener(ev, (e) => { e.preventDefault(); edPane.classList.remove('over'); });
 edPane.addEventListener('drop', async (e) => { await loadFiles([...e.dataTransfer.files]); });
@@ -562,7 +786,7 @@ $('downloadBundle').addEventListener('click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v11');
+  await ctx.audioWorklet.addModule('worklet.js?v=v12');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -591,11 +815,11 @@ $('play').addEventListener('click', async () => {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v11')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v12')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v11')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v12')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({

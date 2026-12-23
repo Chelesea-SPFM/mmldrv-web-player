@@ -47,9 +47,9 @@
 // Before this wiring, setVib() here just counted and dropped every
 // call, so all vibrato disappeared from the fmgen renders (HYDDRA
 // uses L1 on its main FM parts, VALKEN too).
-import { SSGCore, ENV_PARAM32, ENV_PARAM15 } from './fm-core.js?v=v11';
-import { midiToKCKF } from './ym2151.js?v=v11';
-import { freqToFnum } from './ym2608.js?v=v11';
+import { SSGCore, ENV_PARAM32, ENV_PARAM15 } from './fm-core.js?v=v12';
+import { midiToKCKF } from './ym2151.js?v=v12';
+import { freqToFnum } from './ym2608.js?v=v12';
 // The Emscripten glue is pulled in by STATIC import: AudioWorklet-
 // GlobalScope forbids import() (dynamic import), which the previous
 // loadFmgen() relied on -- in a real browser both WASM cores failed
@@ -57,7 +57,7 @@ import { freqToFnum } from './ym2608.js?v=v11';
 // JS approximation core (2026-12-22, found by live-site testing;
 // the Node verification harness cannot detect this because import()
 // and fetch() exist there).
-import fmgenFactory from './fmgen.js?v=v11';
+import fmgenFactory from './fmgen.js?v=v12';
 
 const VIB_CHUNK = 256;
 const KC_CODE_TO_SEMI = [1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11, 12, 13]; // inverse of driver KC table
