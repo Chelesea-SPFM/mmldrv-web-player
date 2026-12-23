@@ -14,14 +14,15 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v12';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v12';
-import { highlightText } from './editor-highlight.js?v=v12';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v12';
-import { mixGainsFor } from './mix-gains.js?v=v12';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v12';
-import { encodeSjis } from './sjis-encode.js?v=v12';
-import { createStoreZip } from './zip-store.js?v=v12';
+import { tickToSec } from './compiler.js?v=v13';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v13';
+import { highlightText } from './editor-highlight.js?v=v13';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v13';
+import { createEditorPopout } from './editor-popout.js?v=v13';
+import { mixGainsFor } from './mix-gains.js?v=v13';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v13';
+import { encodeSjis } from './sjis-encode.js?v=v13';
+import { createStoreZip } from './zip-store.js?v=v13';
 
 const $ = (id) => document.getElementById(id);
 let ctx = null, node = null, gainNode = null;
@@ -440,7 +441,7 @@ $('replaceAll').addEventListener('click', () => {
   replaceMsgEl.textContent = `${r.count} 件置換しました`;
 });
 
-// ---------- pop-out editor window (2026-12-23) ----------
+// ---------- pop-out editor window (2026-12-23; v13 fix) ----------
 // 「別窓で開く」 moves the whole editor block (#editorDock: font
 // row + find panel + editor) into a popup window's document. There
 // is exactly ONE editor instance — the same textarea node lives in
@@ -451,51 +452,52 @@ $('replaceAll').addEventListener('click', () => {
 // editor to fill the window. Closing the popup (or the
 // エディタをこの画面に戻す button) moves the dock back next to
 // the placeholder and the main page returns to its normal layout.
+// The open/close state machine lives in src/editor-popout.js:
+// v12's inline version could not reopen after a ×-close because
+// every open reused the same window name and the returned window
+// was never checked (see that file's header for the full analysis).
 const editorDockEl = $('editorDock');
 const editorPlaceholderEl = $('editorPlaceholder');
 const popoutBtn = $('popoutEditor');
-let editorWin = null;
-let editorWinPoll = null;
 const POPOUT_CSS = `
 html,body{height:100%}
 body{margin:0;padding:10px;background:#14161f;color:#eef;font-family:system-ui,sans-serif}
 #editorDock{display:flex;flex-direction:column;height:100%}
 #editorDock #editor{flex:1 1 auto;height:auto;min-height:0}
 `;
-function openEditorWindow() {
-  if (editorWin && !editorWin.closed) { editorWin.focus(); return; }
-  editorWin = window.open('', 'mmldrvEditorWindow', 'width=1100,height=750,menubar=no,toolbar=no');
-  if (!editorWin) {
+const editorPopout = createEditorPopout({
+  openWindow: (name) => window.open('', name, 'width=1100,height=750,menubar=no,toolbar=no'),
+  dockEl: editorDockEl,
+  placeholderEl: editorPlaceholderEl,
+  popoutBtn,
+  decorateWindow: (w) => {
+    const d = w.document;
+    d.title = 'MMLエディタ — WEB版MMLDRV';
+    const style = d.createElement('style');
+    style.textContent = [...document.querySelectorAll('style')].map(s => s.textContent).join('\n') + POPOUT_CSS;
+    d.head.appendChild(style);
+    w.addEventListener('resize', syncEditorScroll);
+  },
+  onOpened: () => {
+    requestAnimationFrame(() => { renderEditor(); ta.focus(); });
+    log('ℹ エディタを別窓で開きました');
+  },
+  onDocked: () => { requestAnimationFrame(() => { renderEditor(); }); },
+  onBlocked: () => {
     log('⚠ 別窓を開けませんでした（ポップアップがブロックされた可能性があります）');
     $('status').textContent = '別窓を開けませんでした';
-    return;
-  }
-  const d = editorWin.document;
-  d.title = 'MMLエディタ — WEB版MMLDRV';
-  const style = d.createElement('style');
-  style.textContent = [...document.querySelectorAll('style')].map(s => s.textContent).join('\n') + POPOUT_CSS;
-  d.head.appendChild(style);
-  popoutBtn.disabled = true;
-  d.body.appendChild(editorDockEl); // adoptNode: same nodes, new document
-  editorPlaceholderEl.style.display = '';
-  requestAnimationFrame(() => { renderEditor(); ta.focus(); });
-  editorWin.addEventListener('resize', syncEditorScroll);
-  editorWinPoll = setInterval(() => {
-    if (!editorWin || editorWin.closed) dockEditorBack();
-  }, 400);
-  log('ℹ エディタを別窓で開きました');
-}
-function dockEditorBack() {
-  if (editorWinPoll) { clearInterval(editorWinPoll); editorWinPoll = null; }
-  if (editorWin && !editorWin.closed) editorWin.close();
-  editorWin = null;
-  editorPlaceholderEl.parentNode.insertBefore(editorDockEl, editorPlaceholderEl);
-  editorPlaceholderEl.style.display = 'none';
-  popoutBtn.disabled = false;
-  requestAnimationFrame(() => { renderEditor(); });
-}
-popoutBtn.addEventListener('click', openEditorWindow);
-$('popinEditor').addEventListener('click', dockEditorBack);
+  },
+  onDead: () => {
+    log('⚠ 別窓を開けませんでした（閉じた別窓の再利用に失敗しました。もう一度お試しください）');
+    $('status').textContent = '別窓を開けませんでした';
+  },
+  onError: () => {
+    log('⚠ 別窓の準備に失敗したため、エディタをこの画面に戻しました');
+    $('status').textContent = '別窓を開けませんでした';
+  },
+});
+popoutBtn.addEventListener('click', () => editorPopout.open());
+$('popinEditor').addEventListener('click', () => editorPopout.close());
 
 // ---------- diagnostics / info rendering ----------
 // Store keys of the samples the CURRENT song actually uses
@@ -786,7 +788,7 @@ $('downloadBundle').addEventListener('click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v12');
+  await ctx.audioWorklet.addModule('worklet.js?v=v13');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -815,11 +817,11 @@ $('play').addEventListener('click', async () => {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v12')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v13')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v12')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v13')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
