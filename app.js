@@ -14,18 +14,19 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v16';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v16';
-import { highlightText, markSelection } from './editor-highlight.js?v=v16';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v16';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v16';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v16';
-import { APP_VERSION } from './version.js?v=v16';
-import { mixGainsFor } from './mix-gains.js?v=v16';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v16';
-import { encodeSjis } from './sjis-encode.js?v=v16';
-import { createStoreZip } from './zip-store.js?v=v16';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v16';
+import { tickToSec } from './compiler.js?v=v17';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v17';
+import { highlightText, markSelection } from './editor-highlight.js?v=v17';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v17';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v17';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v17';
+import { APP_VERSION } from './version.js?v=v17';
+import { mixGainsFor } from './mix-gains.js?v=v17';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v17';
+import { encodeSjis } from './sjis-encode.js?v=v17';
+import { createStoreZip } from './zip-store.js?v=v17';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v17';
+import { renderSongToWav } from './wav-export.js?v=v17';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -1060,7 +1061,7 @@ $('downloadBundle').addEventListener('click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v16');
+  await ctx.audioWorklet.addModule('worklet.js?v=v17');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1099,11 +1100,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v16')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v17')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v16')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v17')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -1138,6 +1139,87 @@ function stopPlayback() {
 $('play').addEventListener('click', () => { startPlayback(); });
 $('stop').addEventListener('click', () => { stopPlayback(); });
 $('vol').addEventListener('input', () => { if (gainNode) gainNode.gain.value = $('vol').value / 100; });
+
+// ---------- WAV export (v17, user request 2026-12-24) ----------
+// Render the loaded song offline (src/wav-export.js drives the
+// real engine headlessly) and download it as a 16-bit WAV. The
+// init message is the SAME one startPlayback sends — current
+// module slider gains included, so the file carries the mix the
+// user is hearing — except the channel streams are the one-pass
+// form: a song whose channels loop at their own ¥ points would
+// never end, so the export is one pass (to every channel's own
+// end) plus the release tail. The master volume slider is a
+// monitoring control and is not baked in. Every outcome (start /
+// done / failure) is stated in the log and the status line.
+function exportFileBase() {
+  let base = ((current && current.song && current.song.title) || '').trim()
+    || (current ? current.name : '') || 'song';
+  base = base.replace(/\.(mml|txt)$/i, '');
+  base = base.replace(/[\\/:*?"<>|]/g, '_');
+  base = [...base].map(ch => (ch.codePointAt(0) < 32 ? '_' : ch)).join('');
+  base = base.replace(/\s+/g, ' ').trim().replace(/[. ]+$/, '');
+  if (base.length > 100) base = base.slice(0, 100);
+  return base || 'song';
+}
+let exportingWav = false;
+async function exportWavFile() {
+  if (exportingWav) return;
+  if (!current) { log('⚠ 書き出す曲が読み込まれていません'); return; }
+  exportingWav = true;
+  const btn = $('exportWav');
+  if (btn) btn.disabled = true;
+  try {
+    // Same WASM byte cache as startPlayback (fetched here if
+    // playback has not run yet); the engine cannot fetch inside
+    // the worklet scope, and the offline renderer needs the bytes
+    // in the init message just the same.
+    if (!ensureNode.wasmBinary) {
+      try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v17')).arrayBuffer(); }
+      catch { ensureNode.wasmBinary = null; }
+    }
+    if (!ensureNode.fmgenWasmBinary) {
+      try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v17')).arrayBuffer(); }
+      catch { ensureNode.fmgenWasmBinary = null; }
+    }
+    const hasLoop = current.song.channels.some(
+      c => c.loopTick !== null && c.loopTick !== undefined && c.totalTicks > c.loopTick);
+    log(`💾 WAV書き出しを開始: ${current.name}（1パス分${hasLoop ? '・この曲のチャンネル毎ループは繰り返しません' : ''}、モジュール別ボリュームを反映／音量スライダーは含みません）`);
+    $('status').textContent = 'WAV書き出し中…';
+    const result = await renderSongToWav({
+      init: {
+        type: 'init',
+        modules: current.built.modules,
+        channels: workletChannels(current.song, current.built, { loops: false }),
+        setupOps: current.built.setupOps,
+        tempoMap: current.built.tempoMap,
+        totalTicks: current.built.totalTicks,
+        samples: workletSamples(current.sampleData),
+        missingSamples: current.missing,
+        wasmBinary: ensureNode.wasmBinary || undefined,
+        fmgenWasmBinary: ensureNode.fmgenWasmBinary || undefined,
+        fmCore: ($('fmcore') && $('fmcore').value) || 'fmgen',
+        neutralMix: current.source !== 'preset',
+        moduleGains: userGainsForInit(),
+      },
+      onProgress: (r) => {
+        $('progFill').style.width = Math.floor(r * 100) + '%';
+        $('status').textContent = `WAV書き出し中… ${Math.floor(r * 100)}%`;
+      },
+    });
+    const name = exportFileBase() + '.wav';
+    downloadBlob(new Blob([result.bytes], { type: 'audio/wav' }), name);
+    log(`⬇ WAVを書き出しました: ${name}（${result.seconds.toFixed(1)} 秒＝曲 ${result.songSeconds.toFixed(1)} 秒＋余韻 / 44.1kHz ステレオ 16bit / ${(result.bytes.length / 1024).toFixed(0)} KB / ピーク ${result.peak.toFixed(3)}）`);
+    $('status').textContent = 'WAV書き出し完了';
+  } catch (e) {
+    log('⚠ WAV書き出し失敗: ' + (e && e.message || e));
+    $('status').textContent = 'WAV書き出しに失敗しました';
+  } finally {
+    exportingWav = false;
+    if (btn) btn.disabled = false;
+    $('progFill').style.width = '0%';
+  }
+}
+$('exportWav').addEventListener('click', () => { exportWavFile(); });
 
 renderEditor();
 if (!IS_POPUP) loadPresets(); // the pop-out is editor-only: no presets/playback

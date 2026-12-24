@@ -196,9 +196,11 @@ input[type=range]{accent-color:var(--accent)}
 <h2>再生</h2>
 <div class="row">
 <button id="play" disabled>▶ 再生</button><button id="stop">■ 停止</button>
+<button id="exportWav">WAV書き出し</button>
 <span id="status" class="note">曲を読み込んでください</span>
 </div>
 <div id="prog"><div id="progFill"></div></div>
+<p class="note">WAV書き出し: 読み込んだ曲を1パス分（チャンネル毎ループは繰り返しません）＋末尾の余韻まで、モジュール別ボリュームを反映して 44.1kHz／ステレオ／16bit のWAVで保存します。</p>
 <div class="row">
 <span id="pos">0:00.0 / 0:00.0（tick 0 / 0）</span>
 <label class="vol">音量 <input type="range" id="vol" min="0" max="100" value="100"></label>
@@ -225,5 +227,5 @@ FM音源コア「ymfm」は Aaron Giles 氏作です（BSD 3-Clause License、<a
 
 <p class="note">このページは静的ホスティング（GitHub Pages 等）で動作します。AudioWorklet のため http(s) での配信が必要です（file:// では動きません）。ローカルで試す場合は、このフォルダで <code>python3 -m http.server 8765</code> を起動し、Chromeで <code>http://127.0.0.1:8765/</code> を開いてください。</p>
 </main>
-<script type="module" src="app.js?v=v16"></script>
+<script type="module" src="app.js?v=v17"></script>
 </body></html>
