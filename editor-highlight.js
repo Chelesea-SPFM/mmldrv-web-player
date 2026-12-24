@@ -23,6 +23,43 @@
 
 const CHAN_HEADER = /^[MG][0-9]*:[0-9]+(,[0-9]+)*/;
 
+// Mark the segments covered by a character range as selected
+// (v16). The editor's visible glyphs live in the backdrop layer
+// under a transparent-text textarea, so the native ::selection
+// background — painted in the textarea's own layer, ABOVE the
+// backdrop — covers the glyphs with an opaque block and the
+// selection reads as an unreadable blue smear (the textarea's own
+// glyphs are transparent). The backdrop therefore draws the
+// selection itself: this returns the per-line segment lists with
+// an extra `sel: true` flag on the pieces inside
+// [selStart, selEnd), split at the range boundaries. Pure: the
+// caller renders `sel` pieces with the selection background, so
+// the glyphs stay visible on top of it. An empty range (caret
+// only) returns the input unchanged.
+export function markSelection(hl, selStart, selEnd) {
+  if (!(selEnd > selStart)) return hl;
+  let offset = 0;
+  return hl.map(segs => {
+    const lineStart = offset;
+    offset += segs.reduce((n, s) => n + s.text.length, 0) + 1; // + '\n'
+    const lineEnd = offset - 1;
+    if (selEnd <= lineStart || selStart >= lineEnd) return segs;
+    const out = [];
+    let pos = lineStart;
+    for (const s of segs) {
+      const a = pos, b = pos + s.text.length;
+      pos = b;
+      if (b <= selStart || a >= selEnd) { out.push(s); continue; }
+      const cutA = Math.max(a, selStart) - a;
+      const cutB = Math.min(b, selEnd) - a;
+      if (cutA > 0) out.push({ text: s.text.slice(0, cutA), cls: s.cls });
+      out.push({ text: s.text.slice(cutA, cutB), cls: s.cls, sel: true });
+      if (cutB < s.text.length) out.push({ text: s.text.slice(cutB), cls: s.cls });
+    }
+    return out;
+  });
+}
+
 export function highlightLine(line) {
   if (line.length === 0) return [{ text: '', cls: '' }];
   const first = line[0];

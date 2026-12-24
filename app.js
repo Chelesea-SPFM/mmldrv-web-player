@@ -14,17 +14,18 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v15';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v15';
-import { highlightText } from './editor-highlight.js?v=v15';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v15';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v15';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v15';
-import { APP_VERSION } from './version.js?v=v15';
-import { mixGainsFor } from './mix-gains.js?v=v15';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v15';
-import { encodeSjis } from './sjis-encode.js?v=v15';
-import { createStoreZip } from './zip-store.js?v=v15';
+import { tickToSec } from './compiler.js?v=v16';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v16';
+import { highlightText, markSelection } from './editor-highlight.js?v=v16';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v16';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v16';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v16';
+import { APP_VERSION } from './version.js?v=v16';
+import { mixGainsFor } from './mix-gains.js?v=v16';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v16';
+import { encodeSjis } from './sjis-encode.js?v=v16';
+import { createStoreZip } from './zip-store.js?v=v16';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v16';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -87,31 +88,37 @@ function renderEditorFileName() {
 // only exist so the user can rebalance e.g. SPW against the FM
 // modules for songs loaded as user MML (whose approved balance, if
 // any, is not applied). Values are remembered PER SONG in this
-// browser (localStorage, keyed by a hash of the MML text), so a
-// balance tuned by ear comes back the next time the same song is
-// loaded, and one song's tuning never leaks into another.
+// browser (localStorage), so a balance tuned by ear comes back the
+// next time the same song is loaded, and one song's tuning never
+// leaks into another.
+//
+// The storage key is a STABLE song identity (src/gain-store.js):
+// the song title, else the file/preset name — never the text
+// itself. Up to v15 the key was a hash of the full MML text, so
+// ANY edit changed the key, the restore found nothing, and the
+// sliders reset on every re-load (user report, 2026-12-24:
+// 「読み込むとモジュールバランスがいちいちリセットされる」).
+// Loading itself never resets the sliders now; it only restores
+// what was saved for this song (gain-store also migrates balances
+// saved under the old text-hash keys).
 const userGainDb = {};
 let gainStoreKey = null;
-function songGainKey(text) {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193); }
-  return 'mmldrv-gains:' + (h >>> 0).toString(16) + ':' + text.length;
-}
 function saveUserGains() {
   if (!gainStoreKey) return;
-  try {
-    if (Object.keys(userGainDb).length) localStorage.setItem(gainStoreKey, JSON.stringify(userGainDb));
-    else localStorage.removeItem(gainStoreKey);
-  } catch { /* storage unavailable (private mode etc.): session-only */ }
+  try { saveSongGains(localStorage, gainStoreKey, userGainDb); }
+  catch { /* storage unavailable (private mode etc.): session-only */ }
 }
-function restoreUserGains(text) {
-  gainStoreKey = songGainKey(text);
+function restoreUserGains(text, song, name, built) {
   for (const k of Object.keys(userGainDb)) delete userGainDb[k];
   try {
-    const saved = JSON.parse(localStorage.getItem(gainStoreKey) || '{}');
-    for (const [k, v] of Object.entries(saved))
-      if (Number.isFinite(v)) userGainDb[k] = Math.max(-24, Math.min(24, v));
-  } catch { /* corrupted/unavailable: start flat */ }
+    const r = loadSongGains(localStorage, {
+      text, title: song ? song.title : '', name,
+      modules: built ? built.modules : [],
+    });
+    gainStoreKey = r.key;
+    Object.assign(userGainDb, r.gains);
+    if (r.migrated) log('ℹ 保存済みモジュールバランスを新しい曲キーへ引き継ぎました');
+  } catch { gainStoreKey = null; /* storage unavailable: start flat */ }
 }
 const dbToLin = (dbv) => Math.pow(10, dbv / 20);
 const fmtDb = (dbv) => (dbv > 0 ? '+' : dbv < 0 ? '' : '±') + dbv.toFixed(1) + ' dB';
@@ -226,10 +233,19 @@ function syncEditorScroll() {
 }
 function renderEditor() {
   const lines = ta.value.split('\n');
-  const hl = highlightText(ta.value);
+  // The selection is drawn HERE, in the backdrop (v16): the
+  // textarea's own glyphs are transparent and its native
+  // ::selection background paints in the textarea layer above the
+  // backdrop, hiding the glyphs under an opaque block. Marking the
+  // selected segments in the backdrop keeps the characters visible
+  // on the selection color, like the genuine editor.
+  const hl = markSelection(highlightText(ta.value), ta.selectionStart ?? 0, ta.selectionEnd ?? 0);
   gutterInnerEl.innerHTML = lines.map((_, i) => `<div class="gnum">${i + 1}</div>`).join('');
   backdropCodeEl.innerHTML = hl.map(segs =>
-    '<div class="bl">' + segs.map(s => s.cls ? `<span class="tk-${s.cls}">${escHtml(s.text)}</span>` : escHtml(s.text)).join('') + '</div>'
+    '<div class="bl">' + segs.map(s => {
+      const cls = [s.cls ? `tk-${s.cls}` : '', s.sel ? 'ed-sel' : ''].filter(Boolean).join(' ');
+      return cls ? `<span class="${cls}">${escHtml(s.text)}</span>` : escHtml(s.text);
+    }).join('') + '</div>'
   ).join('');
   edLines = [...backdropCodeEl.children];
   edNums = [...gutterInnerEl.children];
@@ -284,6 +300,21 @@ for (const ev of ['keyup', 'click', 'select']) ta.addEventListener(ev, () => {
   const ln = ta.value.slice(0, ta.selectionStart).split('\n').length;
   if (ln !== edCaretLine) { edCaretLine = ln; applyEditorMarks(); }
 });
+// Selection mirror (v16): whenever the textarea's selection range
+// changes — mouse drag, Shift+click, Shift+arrows, or a
+// programmatic setSelectionRange from find/replace — re-render the
+// backdrop so its selection painting follows. mousemove with the
+// button held covers drags in browsers that only fire 'select' on
+// release; the rAF queue collapses the stream into one render.
+let edSelStart = -1, edSelEnd = -1;
+function syncSelectionRender() {
+  if (ta.selectionStart === edSelStart && ta.selectionEnd === edSelEnd) return;
+  edSelStart = ta.selectionStart;
+  edSelEnd = ta.selectionEnd;
+  queueRenderEditor();
+}
+for (const ev of ['select', 'keyup', 'click', 'mouseup']) ta.addEventListener(ev, syncSelectionRender);
+ta.addEventListener('mousemove', (e) => { if (e.buttons & 1) syncSelectionRender(); });
 ta.addEventListener('keydown', (e) => {
   if (e.key === 'Tab') {
     // Genuine editor: Tab inserts a literal tab (tab width 4).
@@ -811,7 +842,7 @@ function loadMMLText(text, name, source) {
     if (e.line && source !== 'preset') markErrorLine(e.line);
     return { ok: false, error: e.message, errorLine: e.line || null };
   }
-  restoreUserGains(text);
+  restoreUserGains(text, compiled.song, name, compiled.built);
   current = {
     name, source,
     song: compiled.song, built: compiled.built,
@@ -1029,7 +1060,7 @@ $('downloadBundle').addEventListener('click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v15');
+  await ctx.audioWorklet.addModule('worklet.js?v=v16');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1068,11 +1099,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v15')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v16')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v15')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v16')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({

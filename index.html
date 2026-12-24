@@ -39,7 +39,14 @@ a{color:#8fd0ff}
 .bl.issueline{background-image:linear-gradient(#ffb340,#ffb340);background-position:left bottom;background-size:2ch 2px;background-repeat:no-repeat}
 .tk-pipe{color:#50c8ff}.tk-macro{color:#ffa050}.tk-comment{color:#ffff50}.tk-chan{color:#80ff80}
 #mmlText{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:10px 12px;border:0;outline:none;resize:none;background:transparent;color:transparent;caret-color:#fff;font-family:var(--edfont);font-size:var(--edfs);line-height:var(--edlh);tab-size:4;white-space:pre;overflow:auto}
-#mmlText::selection{background:rgb(40,80,140);color:transparent}
+/* Selection is painted by the backdrop (.ed-sel in the rendered
+   lines), NOT by the native ::selection: the native background is
+   drawn in the textarea's layer above the backdrop and would hide
+   the (only) visible glyphs under an opaque block. Keep the
+   native selection background transparent; the backdrop's glyphs
+   sit on their own selection color and stay readable. */
+#mmlText::selection{background:transparent;color:transparent}
+.ed-sel{background:rgb(40,80,140)}
 #mmlText::placeholder{color:#667}
 .fsBtn.on{background:var(--accent);color:#20101a;font-weight:700}
 /* ---- find / replace panel (2026-12-23) ----
@@ -218,5 +225,5 @@ FM音源コア「ymfm」は Aaron Giles 氏作です（BSD 3-Clause License、<a
 
 <p class="note">このページは静的ホスティング（GitHub Pages 等）で動作します。AudioWorklet のため http(s) での配信が必要です（file:// では動きません）。ローカルで試す場合は、このフォルダで <code>python3 -m http.server 8765</code> を起動し、Chromeで <code>http://127.0.0.1:8765/</code> を開いてください。</p>
 </main>
-<script type="module" src="app.js?v=v15"></script>
+<script type="module" src="app.js?v=v16"></script>
 </body></html>
