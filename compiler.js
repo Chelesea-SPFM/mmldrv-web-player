@@ -29,6 +29,60 @@ export const QUARTER = 192;
 // volume maths matches the original driver bit for bit.
 export const VOL_TBL = [0, 89, 93, 95, 98, 101, 103, 106, 109, 110, 114, 117, 119, 122, 125, 127];
 
+// Module type tokens accepted in a |M<n> <type> header — the FULL
+// list the genuine parser accepts, from mmlparser.cpp setupParse()
+// (the 'M' branch, lines 425-566 of the mmldrv2src copy). The
+// genuine comparisons are exact and case-sensitive (getString()
+// reads an [0-9a-zA-Z]+ token verbatim); this compiler has always
+// upper-cased the token first, a deliberate leniency kept here.
+// Each token resolves to a canonical chip name; `driver` names the
+// playback driver that implements it in this player, or null for
+// chips the genuine parser accepts but this player does not yet
+// implement (those modules parse normally and are reported as
+// unsupported — see the header handling in compileMML). `genuine`
+// is the SCCI2 type constant and `channels` the channel count the
+// genuine SoundData::addModule() assigns (sounddata.cpp). The
+// genuine header has NO clock field (mmldrv2.txt: "|M[module no]
+// [SoundChipName]"); the parser never calls SoundModule::setClock,
+// so clocks here follow this player's established defaults
+// (YM2151: first module 4 MHz, later ones 3.579545 MHz — the
+// genuine Internal slot convention; YM2608: 7.9872 MHz).
+// Full table with sources: docs/MODULE_TYPES.md.
+export const MODULE_TYPES = {
+  // token:      canonical    driver      genuine type        ch
+  YM2608:  { canonical: 'YM2608',  driver: 'YM2608', genuine: 'SC2_TYPE_YM2608',  channels: 16 },
+  OPNA:    { canonical: 'YM2608',  driver: 'YM2608', genuine: 'SC2_TYPE_YM2608',  channels: 16 },
+  YM2151:  { canonical: 'YM2151',  driver: 'YM2151', genuine: 'SC2_TYPE_YM2151',  channels: 8 },
+  OPM:     { canonical: 'YM2151',  driver: 'YM2151', genuine: 'SC2_TYPE_YM2151',  channels: 8 },
+  SPW:     { canonical: 'SPW',     driver: 'SPW',    genuine: 'SC2_TYPE_SPW',     channels: 24 },
+  SPPCM:   { canonical: 'SPPCM',   driver: 'SPW',    genuine: 'SC2_TYPE_SPPCM',   channels: 24 },
+  SSG:     { canonical: 'SSG',     driver: null,     genuine: 'SC2_TYPE_AY8910',  channels: 3 },
+  SCC:     { canonical: 'SCC',     driver: null,     genuine: 'SC2_TYPE_SCC',     channels: 5 },
+  YM3526:  { canonical: 'YM3526',  driver: null,     genuine: 'SC2_TYPE_YM3526',  channels: 11 },
+  OPL:     { canonical: 'YM3526',  driver: null,     genuine: 'SC2_TYPE_YM3526',  channels: 11 },
+  YM3812:  { canonical: 'YM3812',  driver: null,     genuine: 'SC2_TYPE_YM3812',  channels: 11 },
+  OPL2:    { canonical: 'YM3812',  driver: null,     genuine: 'SC2_TYPE_YM3812',  channels: 11 },
+  YM2413:  { canonical: 'YM2413',  driver: null,     genuine: 'SC2_TYPE_YM2413',  channels: 11 },
+  OPLL:    { canonical: 'YM2413',  driver: null,     genuine: 'SC2_TYPE_YM2413',  channels: 11 },
+  YM2203:  { canonical: 'YM2203',  driver: null,     genuine: 'SC2_TYPE_YM2203',  channels: 6 },
+  OPN:     { canonical: 'YM2203',  driver: null,     genuine: 'SC2_TYPE_YM2203',  channels: 6 },
+  YM2612:  { canonical: 'YM2612',  driver: null,     genuine: 'SC2_TYPE_YM2612',  channels: 13 },
+  OPN2:    { canonical: 'YM2612',  driver: null,     genuine: 'SC2_TYPE_YM2612',  channels: 13 },
+  SN76489: { canonical: 'SN76489', driver: null,     genuine: 'SC2_TYPE_SN76489', channels: 4 },
+  DCSG:    { canonical: 'SN76489', driver: null,     genuine: 'SC2_TYPE_SN76489', channels: 4 },
+  Y8950:   { canonical: 'Y8950',   driver: null,     genuine: 'SC2_TYPE_Y8950',   channels: 12 },
+  YM2610:  { canonical: 'YM2610',  driver: null,     genuine: 'SC2_TYPE_YM2610',  channels: 16 },
+  OPNB:    { canonical: 'YM2610',  driver: null,     genuine: 'SC2_TYPE_YM2610',  channels: 16 },
+  '8253':  { canonical: '8253',    driver: null,     genuine: 'SC2_TYPE_8253',    channels: 3 },
+  YMF825:  { canonical: 'YMF825',  driver: null,     genuine: 'SC2_TYPE_YMF825',  channels: 16 },
+  YMF262:  { canonical: 'YMF262',  driver: null,     genuine: 'SC2_TYPE_YMF262',  channels: 20 },
+  OPL3:    { canonical: 'YMF262',  driver: null,     genuine: 'SC2_TYPE_YMF262',  channels: 20 },
+  SAM2695: { canonical: 'SAM2695', driver: null,     genuine: 'SC2_TYPE_SAM2695', channels: 20 },
+  MIDI:    { canonical: 'MIDI',    driver: null,     genuine: 'SC2_TYPE_MIDI',    channels: 20 },
+  YM2414:  { canonical: 'YM2414',  driver: null,     genuine: 'SC2_TYPE_YM2414',  channels: 8 },
+  OPZ:     { canonical: 'YM2414',  driver: null,     genuine: 'SC2_TYPE_YM2414',  channels: 8 },
+};
+
 const SEMI = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
 
 function lengthToTicks(num, dots, defLen) {
@@ -121,7 +175,7 @@ function expandLoops(s, state) {
 
 export function compileMML(text) {
   const song = {
-    title: '', modules: {}, tones: {}, macros: {}, pcm: {},
+    title: '', modules: {}, moduleDefs: {}, tones: {}, macros: {}, pcm: {},
     groups: {}, tempoMap: [[0, 120]], channels: [],
     diagnostics: { unsupported: {}, notes: [], lineIssues: [] },
   };
@@ -216,7 +270,35 @@ export function compileMML(text) {
     // (the genuine tone reader returns at the next construct); the
     // calls below are no-ops when nothing is pending.
     if ((m = s.match(/^\|"(.*)"\s*$/))) { flushTone(); song.title = m[1]; continue; }
-    if ((m = s.match(/^\|M(\d+)\s*(\S+)\s*$/))) { flushTone(); song.modules[+m[1]] = m[2].toUpperCase(); continue; }
+    if ((m = s.match(/^\|M(\d+)\s*(\S+)\s*$/))) { flushTone();
+      // Resolve the type token through MODULE_TYPES (the genuine
+      // parser's full list): aliases land on their canonical chip so
+      // every downstream dispatch (drivers, worklet cores, gain
+      // identity) sees one name per chip; known-but-unimplemented
+      // chips parse normally and are flagged at this line instead of
+      // silently producing no sound.
+      const modNo = +m[1], token = m[2].toUpperCase();
+      const info = MODULE_TYPES[token];
+      if (info) {
+        song.modules[modNo] = info.canonical;
+        song.moduleDefs[modNo] = { token, canonical: info.canonical, line: curLine, supported: !!info.driver };
+        if (!info.driver) {
+          const disp = token === info.canonical ? token : `${token}（${info.canonical}）`;
+          song.diagnostics.lineIssues.push({ line: curLine, message: `モジュール M${modNo}（${disp}）は未対応のチップです。このモジュールのチャンネルは鳴りません` });
+        } else if (token !== info.canonical) {
+          song.diagnostics.notes.push(`M${modNo}: ${token} は ${info.canonical} の別名として読み込みました`);
+        }
+      } else {
+        // A token the genuine parser rejects outright (hard error
+        // there: 指定できないモジュールが設定されています). Keep the
+        // raw token so the module's channels are counted as
+        // unsupported downstream, and say so at the header line.
+        song.modules[modNo] = token;
+        song.moduleDefs[modNo] = { token, canonical: token, line: curLine, supported: false };
+        song.diagnostics.lineIssues.push({ line: curLine, message: `モジュール M${modNo} の種別「${token}」は指定できません（純正ではエラーになります）。このモジュールのチャンネルは鳴りません` });
+      }
+      continue;
+    }
     if ((m = s.match(/^\|G(\d+)\s+(.*)$/))) { flushTone();
       const targets = [];
       // genuine group definitions skip spaces around the ':' and the
@@ -228,6 +310,12 @@ export function compileMML(text) {
     }
     if (s === '|V') { flushTone(); flags.volSwap = true; continue; }
     if (s === '|v') { flushTone(); flags.volSwap = false; continue; }
+    if (/^\|M\d/.test(s)) { flushTone();
+      // Starts like a module definition but does not match the
+      // |M<n> <type> form (e.g. trailing junk after the type token).
+      song.diagnostics.lineIssues.push({ line: curLine, message: 'モジュール定義の形式が解釈できませんでした: ' + s.slice(0, 60) });
+      continue;
+    }
     if (s.startsWith('|')) { flushTone(); diag('pipe:' + s.slice(0, 4)); continue; }
 
     if ((m = s.match(/^@\s*(\d+)\s*$/))) { flushTone(); pendingTone = { num: +m[1], rows: [], line: curLine }; continue; }

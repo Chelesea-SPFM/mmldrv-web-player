@@ -38,7 +38,7 @@
 // file sounds like the mix the user is hearing. The master volume
 // slider is a monitoring control and is NOT baked in.
 
-import { APP_VERSION } from './version.js?v=v19';
+import { APP_VERSION } from './version.js?v=v20';
 
 // Generation marker (v19, 2026-12-25): app.js compares this
 // against its own APP_VERSION at startup and again before every
@@ -97,7 +97,7 @@ export function loadEngineClass(sampleRate = EXPORT_SAMPLE_RATE) {
       const prevRegister = globalThis.registerProcessor;
       globalThis.registerProcessor = (name, cls) => { captured = cls; };
       try {
-        await import('./worklet.js?v=v19');
+        await import('./worklet.js?v=v20');
       } finally {
         if (prevRegister !== undefined) globalThis.registerProcessor = prevRegister;
         else delete globalThis.registerProcessor;

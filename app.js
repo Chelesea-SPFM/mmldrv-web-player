@@ -14,19 +14,19 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v19';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v19';
-import { highlightText, markSelection } from './editor-highlight.js?v=v19';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v19';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v19';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v19';
-import { APP_VERSION } from './version.js?v=v19';
-import { mixGainsFor } from './mix-gains.js?v=v19';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v19';
-import { encodeSjis } from './sjis-encode.js?v=v19';
-import { createStoreZip } from './zip-store.js?v=v19';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v19';
-import * as wavExportModule from './wav-export.js?v=v19';
+import { tickToSec } from './compiler.js?v=v20';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v20';
+import { highlightText, markSelection } from './editor-highlight.js?v=v20';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v20';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v20';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v20';
+import { APP_VERSION } from './version.js?v=v20';
+import { mixGainsFor } from './mix-gains.js?v=v20';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v20';
+import { encodeSjis } from './sjis-encode.js?v=v20';
+import { createStoreZip } from './zip-store.js?v=v20';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v20';
+import * as wavExportModule from './wav-export.js?v=v20';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -1092,7 +1092,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v19');
+  await ctx.audioWorklet.addModule('worklet.js?v=v20');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1131,11 +1131,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v19')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v20')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v19')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v20')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -1228,11 +1228,11 @@ async function exportWavFile() {
     // the worklet scope, and the offline renderer needs the bytes
     // in the init message just the same.
     if (!ensureNode.wasmBinary) {
-      try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v19')).arrayBuffer(); }
+      try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v20')).arrayBuffer(); }
       catch { ensureNode.wasmBinary = null; }
     }
     if (!ensureNode.fmgenWasmBinary) {
-      try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v19')).arrayBuffer(); }
+      try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v20')).arrayBuffer(); }
       catch { ensureNode.fmgenWasmBinary = null; }
     }
     const loopChans = current.song.channels.filter(
