@@ -3,20 +3,150 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WEB版MMLDRV — ブラウザで鳴らすMMLプレイヤー</title>
 <style>
-:root{--bg:#14161f;--panel:#1e2130;--line:#444a63;--txt:#eef;--sub:#aab;--accent:#ff7eb6;--ok:#7ee2a0;--warn:#ffd479;--err:#ff8f8f}
+/* ---- v21 console design (2026-12-25) ----
+   Dark console player following the approved UI proposal
+   (Space「MMLDRVプレイヤー UI案」): always-dark console, teal
+   accent #2fe6cf, amber #ffb454 for loop/export, pink #ff5d7e
+   for mute, PCM blue #6ea8ff. Layout: console bar / deck grid
+   (main 1fr + export panel 372px), single column under 900px.
+   Fonts are system stacks only — the package stays fully
+   self-contained (no webfonts / CDN). */
+:root{
+--c-bg:#10141b;--c-panel:#161c26;--c-panel2:#1b222f;--c-inset:#0a0d12;
+--c-line:#262f3f;--c-line2:#323e52;--c-ink:#e9eff6;--c-dim:#8d9cae;--c-faint:#5b6a7d;
+--c-accent:#2fe6cf;--c-accent-dim:#17b3a0;--c-amber:#ffb454;--c-pink:#ff5d7e;
+--c-green:#57e389;--c-blue:#6ea8ff;
+--bg:#0b0e13;--panel:var(--c-panel);--line:var(--c-line);--txt:var(--c-ink);
+--sub:var(--c-dim);--accent:var(--c-accent);--ok:var(--c-green);--warn:var(--c-amber);--err:#ff8f8f;
+--mono:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace}
 *{box-sizing:border-box}
-body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--txt);margin:0;padding:20px}
-main{max-width:920px;margin:auto}
-h1{font-size:22px;margin:4px 0 6px}
-h2{font-size:15px;margin:0 0 10px;color:var(--sub);letter-spacing:.05em}
-section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:14px 0}
-button{font-size:15px;padding:9px 20px;border:0;border-radius:999px;margin:4px 8px 4px 0;cursor:pointer;background:#39405e;color:#fff}
-button:disabled{opacity:.4;cursor:default}
-#play{background:var(--accent);color:#20101a;font-weight:700;font-size:16px;padding:10px 26px}
-.preset{font-weight:700}
+body{font-family:"Hiragino Kaku Gothic ProN","Hiragino Sans","Noto Sans JP",system-ui,sans-serif;background:linear-gradient(180deg,#0b0e13,#07090c);color:var(--txt);margin:0;padding:20px 16px 40px}
+main{max-width:1180px;margin:auto}
+.mono{font-family:var(--mono)}
+.label{font-family:var(--mono);font-size:10.5px;letter-spacing:.16em;color:var(--c-faint);text-transform:uppercase}
 .note{color:var(--sub);line-height:1.7;font-size:13.5px}
 code{color:var(--warn)}
-a{color:#8fd0ff}
+button{font-size:14px;padding:8px 16px;border:1px solid var(--c-line2);border-radius:999px;margin:4px 8px 4px 0;cursor:pointer;background:#39405e;color:#fff}
+button:disabled{opacity:.4;cursor:default}
+select{background:#12141d;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+input[type=file]{margin:6px 0}
+input[type=range]{accent-color:var(--c-accent-dim)}
+.spacer{flex:1 1 auto}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+/* ---- console frame ---- */
+.console{border:1px solid #2b3547;border-radius:20px;background:linear-gradient(180deg,#171d28,#10141b);overflow:hidden;box-shadow:0 18px 50px rgba(0,0,0,.45)}
+.cbar{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--c-line);background:rgba(255,255,255,.02)}
+.cdot{width:11px;height:11px;border-radius:50%;flex:0 0 auto}
+.cbrand{margin-left:8px;font-family:var(--mono);font-size:13px;color:var(--c-dim);letter-spacing:.06em}
+.cbrand b{color:var(--c-ink);font-size:14px}
+.cbadge{margin-left:auto;font-family:var(--mono);font-size:11.5px;color:var(--c-accent);border:1px solid var(--c-accent-dim);border-radius:999px;padding:3px 12px}
+.deck{display:grid;grid-template-columns:1fr 372px;min-height:0}
+.deck-main{padding:18px 20px 20px;min-width:0}
+.deck-side{border-left:1px solid var(--c-line);padding:18px;background:rgba(0,0,0,.18);min-width:0}
+.deck-main>section{background:var(--c-panel);border:1px solid var(--c-line);border-radius:14px;padding:14px 16px;margin:0 0 14px}
+.deck-main>section#playerSection{background:transparent;border:0;padding:2px 0 0;margin-bottom:18px}
+.deck-main h2{font-size:15px;margin:0 0 10px;color:var(--sub);letter-spacing:.05em}
+@media (max-width:900px){
+.deck{grid-template-columns:1fr}
+.deck-side{border-left:0;border-top:1px solid var(--c-line)}
+}
+/* ---- track head: cover + meta ---- */
+.track-head{display:flex;gap:16px;align-items:flex-start}
+.cover{flex:0 0 auto;width:118px;height:118px;border-radius:14px;border:1px solid var(--c-line2);overflow:hidden;box-shadow:0 8px 24px rgba(0,0,0,.4);background:#05070a}
+.cover svg{display:block;width:100%;height:100%}
+@media (max-width:900px){.cover{width:92px;height:92px}}
+.track-meta{min-width:0;flex:1 1 auto}
+.tfile{font-family:var(--mono);font-size:11.5px;color:var(--c-accent)}
+.ttitle{font-size:24px;font-weight:900;line-height:1.25;margin:3px 0 4px;word-break:break-all}
+.tsub{font-size:13px;color:var(--c-dim)}
+.tchips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.tchip{font-family:var(--mono);font-size:11px;background:var(--c-panel2);border:1px solid var(--c-line);border-radius:8px;padding:3px 9px;color:var(--c-dim)}
+.tchip b{color:var(--c-accent);font-weight:600}
+/* ---- spectrum ---- */
+.spec-panel{margin-top:16px;background:var(--c-inset);border:1px solid var(--c-line);border-radius:14px;padding:10px 12px 12px}
+.spec-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.pstate{display:flex;align-items:center;gap:6px;font-family:var(--mono);font-size:10.5px;letter-spacing:.12em;color:var(--c-dim)}
+.pdot{width:8px;height:8px;border-radius:50%;background:#5b6a7d}
+.pstate.playing .pdot{background:var(--c-pink);animation:blink 1s infinite}
+@keyframes blink{50%{opacity:.25}}
+#spectrumCanvas{display:block;width:100%;height:148px}
+/* ---- seekbar (progress display with loop region; the engine
+   has no seek, so this is a display — see WORKLOG v21) ---- */
+#prog{position:relative;height:14px;margin:30px 2px 8px;background:#232c3b;border-radius:99px}
+#seekLoop{position:absolute;top:0;bottom:0;background:rgba(255,180,84,.28);border-radius:0 99px 99px 0;display:none}
+#progFill{position:absolute;left:0;top:0;bottom:0;width:0%;background:linear-gradient(90deg,#17b3a0,#2fe6cf);border-radius:99px}
+#seekKnob{position:absolute;top:50%;left:0%;width:17px;height:17px;border-radius:50%;background:#fff;border:3px solid #17b3a0;transform:translate(-50%,-50%)}
+#seekMark{position:absolute;top:-19px;transform:translateX(-50%);color:var(--c-amber);font-family:var(--mono);font-size:9.5px;display:none;white-space:nowrap}
+.posrow{display:flex;align-items:baseline;gap:14px}
+#pos{font-family:var(--mono);font-size:14px}
+#loopCount{color:var(--c-amber);font-size:11.5px}
+#barTick{margin-left:auto;color:var(--c-dim);font-size:11.5px}
+/* ---- transport ---- */
+.transport{margin-top:10px}
+#play{width:60px;height:60px;border-radius:50%;border:0;padding:0;margin:0 6px 0 0;background:linear-gradient(135deg,#3ff2da,#14c8b2);color:#06231d;font-size:22px;font-weight:900;box-shadow:0 6px 22px rgba(47,230,207,.35)}
+#stop{width:46px;height:46px;border-radius:12px;padding:0;margin:0;background:var(--c-panel2);border:1px solid var(--c-line2);color:var(--c-ink);font-size:15px}
+label.vol{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--sub)}
+/* ---- channel monitor ---- */
+.mon-head{margin:18px 0 8px}
+#chanMonitor{display:grid;grid-template-columns:repeat(13,1fr);gap:5px}
+@media (max-width:900px){#chanMonitor{grid-template-columns:repeat(10,1fr)}}
+.chcell{aspect-ratio:1.35;background:#1a222f;border:1px solid #232d3f;border-radius:4px}
+.chcell.on{background:var(--c-accent);box-shadow:0 0 10px rgba(47,230,207,.55)}
+.chcell.on.hot{background:var(--c-amber);box-shadow:0 0 10px rgba(255,180,84,.6)}
+.chcell.on.pcm{background:var(--c-blue);box-shadow:0 0 10px rgba(110,168,255,.55)}
+/* ---- module mixer ---- */
+.mix-head{margin:18px 0 4px}
+.mgain{display:grid;grid-template-columns:118px 1fr 76px 30px 30px;gap:6px 10px;align-items:center;margin:7px 0;font-size:14px}
+.mgain-name{font-family:var(--mono);font-size:12.5px;white-space:nowrap;overflow:hidden}
+.mgain input[type=range]{width:100%}
+.mgain-val{font-family:var(--mono);font-size:12px}
+.mgain-base{grid-column:1;font-size:11.5px}
+.mgain-meter{grid-column:2;height:4px;background:#232c3b;border-radius:99px;overflow:hidden}
+.mgain-meter>i{display:block;height:100%;width:0%;background:linear-gradient(90deg,#57e389,#ffb454,#ff5d7e)}
+.msbtn{width:30px;height:30px;padding:0;margin:0;border-radius:8px;background:var(--c-panel2);border:1px solid var(--c-line2);color:var(--c-dim);font-family:var(--mono);font-size:10.5px;font-weight:600}
+.msbtn.mute-on{background:var(--c-pink);color:#2a0a14;border-color:transparent}
+.msbtn.solo-on{background:var(--c-amber);color:#2a1a05;border-color:transparent}
+.mgain.muted .mgain-name,.mgain.muted input[type=range],.mgain.muted .mgain-val,.mgain.muted .mgain-meter{opacity:.38}
+.mgain.master{border-top:1px dashed var(--c-line2);padding-top:10px;margin-top:12px}
+.mgain.master .mgain-name{color:var(--c-accent)}
+#resetGains{font-size:13px;padding:6px 14px}
+#log{background:var(--c-inset);border:1px solid var(--c-line);border-radius:10px;padding:10px;font-family:var(--mono);font-size:12px;white-space:pre-wrap;height:110px;overflow:auto;margin:14px 0 0}
+/* ---- export panel ---- */
+.exp-tabs{display:flex;background:var(--c-inset);border:1px solid var(--c-line);border-radius:99px;padding:4px;gap:4px;margin-bottom:16px}
+.exp-tab{flex:1;border-radius:99px;background:transparent;border:1px solid transparent;color:var(--c-dim);padding:8px 4px;margin:0;font-size:13.5px}
+.exp-tab.on{background:var(--c-panel2);color:var(--c-ink);border-color:var(--c-line2)}
+.exp-group{margin-bottom:14px}
+.exp-group .label{display:block;margin-bottom:7px}
+.seg{display:flex;gap:6px}
+.seg button{flex:1;background:var(--c-panel);border:1px solid var(--c-line2);color:var(--c-dim);border-radius:10px;padding:8px 4px;margin:0;font-size:13px}
+.seg button span{display:block;font-family:var(--mono);font-size:10.5px;margin-top:2px}
+.seg button.on{border-color:var(--c-accent);color:var(--c-accent);background:rgba(47,230,207,.07)}
+.preview-wrap{position:relative;border-radius:12px;overflow:hidden;border:1px solid var(--c-line);background:#05070a}
+#videoPreview{display:block;width:100%}
+.pv-badge{position:absolute;bottom:8px;font-family:var(--mono);font-size:10.5px;padding:3px 8px;border-radius:6px;background:rgba(5,7,10,.78);color:var(--c-ink);border:1px solid var(--c-line2)}
+#pvStyleBadge{left:8px}
+#pvResBadge{right:8px;color:var(--c-accent)}
+.fadeRow{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.fadeRow .label{margin-bottom:2px}
+.switch{position:relative;display:inline-block;width:52px;height:30px;flex:0 0 auto}
+.switch input{opacity:0;width:0;height:0}
+.switch span{position:absolute;inset:0;border-radius:99px;background:#39405e;cursor:pointer;transition:.15s}
+.switch span:before{content:"";position:absolute;width:24px;height:24px;border-radius:50%;background:#fff;top:3px;left:3px;transition:.15s}
+.switch input:checked+span{background:var(--c-accent-dim)}
+.switch input:checked+span:before{transform:translateX(22px)}
+.spec-box{background:var(--c-inset);border:1px solid var(--c-line);border-radius:10px;padding:10px 12px;font-family:var(--mono);font-size:11.5px;margin-bottom:14px}
+.spec-box>div{display:flex;justify-content:space-between;gap:10px;padding:2px 0}
+.spec-box span{color:var(--c-dim)}
+.spec-box b{color:var(--c-ink);font-weight:500;text-align:right}
+.exp-btn{width:100%;height:54px;border:0;border-radius:12px;padding:0;margin:0;font-size:15px;font-weight:900;cursor:pointer}
+.exp-btn.video{background:linear-gradient(135deg,#ffb454,#ff9435);color:#2a1503}
+.exp-btn.audio{background:linear-gradient(135deg,#3ff2da,#14c8b2);color:#06231d}
+.exp-btn:disabled{opacity:.45;cursor:default}
+#expProgWrap{margin-top:14px}
+#expProg{height:8px;background:#232c3b;border-radius:99px;overflow:hidden}
+#expProgFill{height:100%;width:0%;background:linear-gradient(90deg,#ffb454,#ff9435)}
+#expStatus{font-family:var(--mono);font-size:11.5px;color:var(--c-dim)}
+#cancelExport{font-size:12px;padding:5px 12px;margin:0}
 /* ---- MML editor: modelled on the editor bundled with mmldrv2 ----
    Genuine conventions (third_party/mmldrv2src .../window/mmlwindow.cpp
    + GTextEditor): black background, white text, gray line numbers
@@ -49,12 +179,19 @@ a{color:#8fd0ff}
 .ed-sel{background:rgb(40,80,140)}
 #mmlText::placeholder{color:#667}
 .fsBtn.on{background:var(--accent);color:#20101a;font-weight:700}
-/* ---- find / replace panel (2026-12-23) ----
+/* ---- find / replace panel ----
    Modelled on the search / replace dialogs of the mmldrv2 bundled
    editor (上検索 Shift+F3 / 下検索 F3 / 全置換, options 大文字/
    小文字を区別・単語の検索・正規表現; あいまい検索 is not
    implemented). */
-/* ---- pop-out editor mode (2026-12-23, v14) ----
+#findPanel{background:var(--c-inset);border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:0 0 8px;font-family:"MS Gothic","ＭＳ ゴシック",ui-monospace,Menlo,Consolas,monospace}
+.findRow{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:3px 0}
+#findPanel button{font-size:13px;padding:5px 12px;margin:0}
+#findPanel input[type=text]{background:#12141d;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font-family:inherit;font-size:13.5px}
+#findPanel label{font-size:13.5px}
+.findOpts label{color:var(--sub);display:flex;align-items:center;gap:4px}
+#findCount{display:inline-block;min-width:120px}
+/* ---- pop-out editor mode (v14; layout adapted in v21) ----
    「別窓で開く」 opens this same page with ?editor=popup; that
    instance gets body.popupEditor and shows ONLY the editor
    section, stretched to fill the window. Text sync with the main
@@ -62,29 +199,24 @@ a{color:#8fd0ff}
    ever moves between windows (the v12/v13 adoption design was
    abandoned — see WORKLOG 2026-12-23 v14). */
 body.popupEditor{padding:10px}
-body.popupEditor main{max-width:none;display:flex;flex-direction:column;height:calc(100vh - 20px)}
-body.popupEditor main>h1,body.popupEditor main>p.note{display:none}
-body.popupEditor main>section{display:none}
-body.popupEditor #editorSection{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;margin:0}
+body.popupEditor main{max-width:none}
+body.popupEditor .console{height:calc(100vh - 20px);display:flex;flex-direction:column}
+body.popupEditor .cbar,body.popupEditor .deck-side,body.popupEditor .notes{display:none}
+body.popupEditor .deck{display:flex;flex:1 1 auto;min-height:0}
+body.popupEditor .deck-main{flex:1 1 auto;display:flex;flex-direction:column;min-height:0;padding:0}
+body.popupEditor .deck-main>section{display:none}
+body.popupEditor #editorSection{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;margin:0;border:0;border-radius:0}
 body.popupEditor #editorDock{display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
 body.popupEditor #editor{flex:1 1 auto;height:auto;min-height:0}
 body.popupEditor #popoutEditor{display:none}
-/* ---- pop-out remote control bar (2026-12-24, v15) ----
+/* ---- pop-out remote control bar (v15) ----
    Visible ONLY in the pop-out editor: 読み込む / 再生 / 停止
    there are remote commands executed by the main page (the
    samples and the audio engine live there); the outcome comes
    back into #remoteStatus. See src/editor-remote.js. */
 #remoteBar{display:none}
 body.popupEditor #remoteBar{display:flex}
-#findPanel{background:#0d0f16;border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:0 0 8px;font-family:"MS Gothic","ＭＳ ゴシック",ui-monospace,Menlo,Consolas,monospace}
-.findRow{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:3px 0}
-#findPanel button{font-size:13px;padding:5px 12px;margin:0}
-#findPanel input[type=text]{background:#12141d;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font-family:inherit;font-size:13.5px}
-#findPanel label{font-size:13.5px}
-.findOpts label{color:var(--sub);display:flex;align-items:center;gap:4px}
-#findCount{display:inline-block;min-width:120px}
-input[type=file]{margin:6px 0}
-select{background:#12141d;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+/* ---- samples / info ---- */
 #dropZone{border:2px dashed var(--line);border-radius:10px;padding:16px;text-align:center;color:var(--sub);font-size:14px}
 #dropZone.over{border-color:var(--accent);color:var(--txt)}
 table{border-collapse:collapse;font-size:13.5px}
@@ -96,21 +228,63 @@ ul.samples li{padding:2px 0}
 #editor.over{border-color:var(--accent);box-shadow:inset 0 0 0 2px var(--accent)}
 #diag{font-size:13.5px;line-height:1.7}
 #diag .err{color:var(--err)}#diag .warn{color:var(--warn)}
-#log{background:#12141d;border:1px solid var(--line);border-radius:10px;padding:10px;font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap;height:110px;overflow:auto}
-#prog{height:10px;background:#12141d;border:1px solid var(--line);border-radius:99px;overflow:hidden;margin:10px 0 4px}
-#progFill{height:100%;width:0%;background:var(--accent)}
-#pos{font-family:ui-monospace,monospace;font-size:14px}
-.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
-label.vol{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--sub)}
-input[type=range]{accent-color:var(--accent)}
-.mgain{display:flex;align-items:center;gap:10px;margin:5px 0;font-size:14px;flex-wrap:wrap}
-.mgain-name{flex:0 0 104px;font-family:ui-monospace,monospace}
-.mgain input[type=range]{flex:1 1 140px;max-width:300px}
-.mgain-val{flex:0 0 76px;font-family:ui-monospace,monospace}
-#resetGains{font-size:13px;padding:6px 14px}
+.preset{font-weight:700}
+.notes{margin-top:14px}
 </style></head><body><main>
-<h1>🎵 WEB版MMLDRV <span id="appVersion" class="note" style="font-size:14px"></span></h1>
-<p class="note">mmldrv2 のMMLをブラウザだけで再生するプレイヤーです。YM2151 / YM2608 / SPW(SPPCM) の複数モジュールを同時再生します（FMコアは純正相当の fmgen WASM が既定）。MMLを貼り付けてエディタで編集し、そのまま再生できます。まずは「デモを読み込む」で試せます。</p>
+<div class="console">
+<div class="cbar">
+<span class="cdot" style="background:#ff5f57"></span><span class="cdot" style="background:#febc2e"></span><span class="cdot" style="background:#28c840"></span>
+<span class="cbrand"><b>MMLDRV</b> PLAYER — fmgen engine</span>
+<span class="cbadge" id="appVersion"></span>
+</div>
+<div class="deck">
+<div class="deck-main">
+
+<section id="playerSection">
+<div class="track-head">
+<div class="cover" aria-hidden="true"><svg viewBox="0 0 118 118" xmlns="http://www.w3.org/2000/svg"><rect width="118" height="118" fill="#05070a"/><g fill="#17b3a0"><rect x="10" y="66" width="7" height="30"/><rect x="21" y="54" width="7" height="42"/><rect x="32" y="72" width="7" height="24"/><rect x="43" y="44" width="7" height="52"/><rect x="54" y="60" width="7" height="36"/><rect x="65" y="76" width="7" height="20"/></g><rect x="43" y="44" width="7" height="10" fill="#ffb454"/><rect x="82" y="14" width="26" height="26" rx="3" fill="none" stroke="#2fe6cf" stroke-width="2"/><g stroke="#2fe6cf" stroke-width="2"><path d="M88 14v-6M96 14v-6M104 14v-6M88 46v-6M96 46v-6M104 46v-6M82 20h-6M82 28h-6M82 36h-6M114 20h-6M114 28h-6M114 36h-6"/></g><circle cx="95" cy="27" r="4" fill="#2fe6cf"/><path d="M8 104 Q 30 96, 52 102 T 110 100" fill="none" stroke="#2fe6cf" stroke-width="2"/></svg></div>
+<div class="track-meta">
+<div class="tfile" id="songFileName">NO SONG LOADED</div>
+<div class="ttitle" id="songTitle">WEB版MMLDRV</div>
+<div class="tsub" id="songMeta">mmldrv2 のMMLをブラウザだけで再生するプレイヤーです。YM2151 / YM2608 / SPW(SPPCM) の複数モジュールを同時再生します（FMコアは純正相当の fmgen WASM が既定）。MMLを貼り付けてエディタで編集し、そのまま再生できます。まずは「デモを読み込む」で試せます。</div>
+<div class="tchips" id="songChips"></div>
+</div>
+</div>
+<div class="spec-panel">
+<div class="spec-head"><span class="label">Spectrum — 64 Band</span><span class="pstate" id="playStateWrap"><span class="pdot"></span><span id="playState">STOPPED</span></span></div>
+<canvas id="spectrumCanvas" width="880" height="296"></canvas>
+</div>
+<div id="prog"><div id="seekLoop"></div><div id="progFill"></div><div id="seekKnob"></div><div id="seekMark">▼ LOOP</div></div>
+<div class="posrow">
+<span id="pos">0:00.0 / 0:00.0（tick 0 / 0）</span>
+<span id="loopCount"></span>
+<span id="barTick">BAR 001 · TICK 0</span>
+</div>
+<div class="row transport">
+<button id="play" disabled>▶</button><button id="stop">■</button>
+<span id="status" class="note">曲を読み込んでください</span>
+<span class="spacer"></span>
+<label class="vol">FMコア <select id="fmcore">
+<option value="fmgen" selected>fmgen（純正相当）</option>
+<option value="ymfm">ymfm</option>
+<option value="js">JS近似コア</option>
+</select></label>
+</div>
+<div class="mon-head"><span class="label">Channel Monitor — チャンネル発音モニター</span></div>
+<div id="chanMonitor"><span class="note">曲を読み込むと発音モニターが出ます</span></div>
+<div class="mix-head"><span class="label">Module Mixer — モジュール別音量</span></div>
+<div class="note" style="margin-bottom:4px">基準バランスからの調整量です。プリセット曲は検証済みバランス、貼り付け／ファイルのMMLは等倍が基準。再生中の変更も即反映されます。M = ミュート、S = ソロ（このセッション限り）。調整量は曲ごとにこのブラウザへ自動保存され、次に同じ曲を読み込むと戻ります。上げすぎると音が割れることがあります</div>
+<div id="moduleGains"><span class="note">曲を読み込むとモジュールごとに調整できます</span></div>
+<div class="mgain master">
+<span class="mgain-name">MASTER</span>
+<input type="range" id="vol" min="0" max="100" value="100">
+<span class="mgain-val" id="volVal">100%</span>
+<span></span><span></span>
+<div class="mgain-meter"><i id="masterMeter"></i></div>
+</div>
+<button id="resetGains">バランスをリセット</button>
+<pre id="log"></pre>
+</section>
 
 <section id="presetSection" style="display:none">
 <h2>プリセット曲（ワンクリック）</h2>
@@ -192,53 +366,122 @@ input[type=range]{accent-color:var(--accent)}
 <div id="diag"></div>
 </section>
 
-<section>
-<h2>再生</h2>
-<div class="row">
-<button id="play" disabled>▶ 再生</button><button id="stop">■ 停止</button>
-<button id="exportWav">WAV書き出し</button>
-<span id="status" class="note">曲を読み込んでください</span>
 </div>
-<div id="prog"><div id="progFill"></div></div>
-<p class="note">WAV書き出し: 読み込んだ曲を、モジュール別ボリュームを反映して 44.1kHz／ステレオ／16bit のWAVで保存します。チャンネル毎ループのある曲は2ループ分＋末尾フェードアウト、ループしない曲は1パス分＋余韻まで書き出します。</p>
-<div class="row">
-<span id="pos">0:00.0 / 0:00.0（tick 0 / 0）</span>
-<label class="vol">音量 <input type="range" id="vol" min="0" max="100" value="100"></label>
-<label class="vol">FMコア <select id="fmcore">
-<option value="fmgen" selected>fmgen（純正相当）</option>
-<option value="ymfm">ymfm</option>
-<option value="js">JS近似コア</option>
-</select></label>
+<aside class="deck-side" id="exportPanel">
+<div class="exp-tabs">
+<button id="expTabVideo" class="exp-tab on">動画 MP4</button>
+<button id="expTabAudio" class="exp-tab">音声 WAV</button>
 </div>
-<div style="margin-top:12px">
-<div class="note" style="margin-bottom:4px">モジュール別ボリューム（基準バランスからの調整量です。プリセット曲は検証済みバランス、貼り付け／ファイルのMMLは等倍が基準。再生中の変更も即反映されます。調整量は曲ごとにこのブラウザへ自動保存され、次に同じ曲を読み込むと戻ります。上げすぎると音が割れることがあります）</div>
-<div id="moduleGains"><span class="note">曲を読み込むとモジュールごとに調整できます</span></div>
-<button id="resetGains">バランスをリセット</button>
+<div id="videoPane">
+<div class="exp-group">
+<span class="label">Preview — 映像プレビュー</span>
+<div class="preview-wrap">
+<canvas id="videoPreview" width="640" height="360"></canvas>
+<span class="pv-badge" id="pvStyleBadge">SPECTRUM</span>
+<span class="pv-badge" id="pvResBadge">1920 × 1080</span>
 </div>
-<pre id="log"></pre>
-</section>
-
-<section>
-<h2>クレジット・ライセンス</h2>
+</div>
+<div class="exp-group">
+<span class="label">Resolution — 解像度</span>
+<div class="seg" id="resSeg">
+<button data-res="fhd" class="on">FullHD<span>1920 × 1080</span></button>
+<button data-res="hd">HD<span>1280 × 720</span></button>
+</div>
+</div>
+<div class="exp-group">
+<span class="label">Visual Style — 映像スタイル</span>
+<div class="seg" id="styleSeg">
+<button data-style="spectrum" class="on">スペクトラム</button>
+<button data-style="wave">波形</button>
+<button data-style="grid">CHグリッド</button>
+</div>
+</div>
+<div class="exp-group">
+<span class="label">Frame Rate</span>
+<div class="seg" id="fpsSeg">
+<button data-fps="60" class="on">60 fps</button>
+<button data-fps="30">30 fps</button>
+</div>
+</div>
+<div class="exp-group">
+<span class="label">Loop — ループ回数</span>
+<div class="seg loopSeg">
+<button data-loops="1">1回</button>
+<button data-loops="2" class="on">2回</button>
+<button data-loops="3">3回</button>
+</div>
+</div>
+<div class="exp-group fadeRow">
+<div>
+<span class="label">Fade Out — 末尾フェードアウト</span>
+<div class="note" style="font-size:12px">最終ループの終わりに最大5秒</div>
+</div>
+<label class="switch"><input type="checkbox" class="fadeToggle" checked><span></span></label>
+</div>
+<div class="spec-box" id="videoSpec"></div>
+<p class="note" id="videoUnavailable" style="display:none">⚠ このブラウザでは WebCodecs（動画エンコード機能）が使えないため、動画書き出しは無効です。プレイヤー自体は通常どおり使えます。</p>
+<button id="exportVideo" class="exp-btn video">動画を書き出す</button>
+</div>
+<div id="audioPane" style="display:none">
+<div class="exp-group">
+<span class="label">Format — 形式</span>
+<div class="spec-box">
+<div><span>形式</span><b>WAV / PCM 16bit</b></div>
+<div><span>サンプリング</span><b>44.1 kHz ステレオ</b></div>
+<div><span>エンジン</span><b>現行書き出しと同一経路</b></div>
+</div>
+</div>
+<div class="exp-group">
+<span class="label">Loop — ループ回数</span>
+<div class="seg loopSeg">
+<button data-loops="1">1回</button>
+<button data-loops="2" class="on">2回</button>
+<button data-loops="3">3回</button>
+</div>
+</div>
+<div class="exp-group fadeRow">
+<div>
+<span class="label">Fade Out — 末尾フェードアウト</span>
+<div class="note" style="font-size:12px">最終ループの終わりに最大5秒</div>
+</div>
+<label class="switch"><input type="checkbox" class="fadeToggle" checked><span></span></label>
+</div>
+<div class="spec-box" id="audioSpec"></div>
+<p class="note">WAV書き出し: 読み込んだ曲を、モジュール別ボリュームを反映して 44.1kHz／ステレオ／16bit のWAVで保存します。チャンネル毎ループのある曲は2ループ分＋末尾フェードアウト（ループ回数とフェードの設定に従います）、ループしない曲は1パス分＋余韻まで書き出します。</p>
+<button id="exportWav" class="exp-btn audio">WAVを書き出す</button>
+</div>
+<div id="expProgWrap" style="display:none">
+<div id="expProg"><div id="expProgFill"></div></div>
+<div class="row" style="margin-top:6px">
+<span id="expStatus"></span>
+<span class="spacer"></span>
+<button id="cancelExport">キャンセル</button>
+</div>
+</div>
+</aside>
+</div>
+</div>
+<section class="notes" style="background:var(--c-panel);border:1px solid var(--c-line);border-radius:14px;padding:14px 16px">
+<h2 style="font-size:15px;margin:0 0 10px;color:var(--sub);letter-spacing:.05em">クレジット・ライセンス</h2>
 <p class="note">FM音源コア「fmgen」は cisc 氏作（FM Sound Generator, Copyright (C) cisc 1998, 2003）です。本プレイヤーでは fmgen 008 のソースコードを無改変で使用し、WebAssembly 化のための wrapper とアダプタのみを本プロジェクトが追加しています。ライセンス条件の原文は <a href="fmgen-readme.txt">fmgen readme（原文）</a>、クレジットと追加・変更点の明示は <a href="fmgen-CREDITS.txt">fmgen CREDITS</a> をご覧ください。<br>
 FM音源コア「ymfm」は Aaron Giles 氏作です（BSD 3-Clause License、<a href="ymfm-LICENSE.txt">ライセンス全文</a>）。<br>
 このプレイヤーは mmldrv2 のMML仕様をブラウザ上に再実装したもので、無償・非商用で公開しています。再生できる曲のデータは同梱していません。お手持ちのMMLを貼り付けてお使いください。</p>
 </section>
-
-<p class="note">このページは静的ホスティング（GitHub Pages 等）で動作します。AudioWorklet のため http(s) での配信が必要です（file:// では動きません）。ローカルで試す場合は、このフォルダで <code>python3 -m http.server 8765</code> を起動し、Chromeで <code>http://127.0.0.1:8765/</code> を開いてください。</p>
+<p class="note notes">このページは静的ホスティング（GitHub Pages 等）で動作します。AudioWorklet のため http(s) での配信が必要です（file:// では動きません）。ローカルで試す場合は、このフォルダで <code>python3 -m http.server 8765</code> を起動し、Chromeで <code>http://127.0.0.1:8765/</code> を開いてください。</p>
 </main>
 <script>
-// Generation consistency check (v19, 2026-12-25): the public
-// flat edition versions every module URL (?v=vNN), but a partial
-// upload can still leave an older file's CONTENT on the server
-// under the new URL, and a never-reloaded tab keeps running old
-// code — in v18 that silently turned the 2-loop WAV export into
-// a one-pass file under a "2 loops" success log. This checker is
-// independent of app.js: it derives the expected generation from
-// this page's own module script tag, re-fetches the critical
-// files bypassing the HTTP cache, and shows a banner naming any
-// file whose content belongs to another generation. On an
-// unversioned (dev) page it does nothing.
+// Generation consistency check (v19, 2026-12-25; extended to the
+// video export in v21): the public flat edition versions every
+// module URL (?v=vNN), but a partial upload can still leave an
+// older file's CONTENT on the server under the new URL, and a
+// never-reloaded tab keeps running old code — in v18 that
+// silently turned the 2-loop WAV export into a one-pass file
+// under a "2 loops" success log. This checker is independent of
+// app.js: it derives the expected generation from this page's
+// own module script tag, re-fetches the critical files bypassing
+// the HTTP cache, and shows a banner naming any file whose
+// content belongs to another generation. On an unversioned
+// (dev) page it does nothing.
 window.addEventListener('load', () => {
   setTimeout(() => {
     try {
@@ -259,6 +502,9 @@ window.addEventListener('load', () => {
         const wavText = await get(dir + 'wav-export.js' + q);
         if (!wavText.includes('WAV_EXPORT_MODULE_VERSION')
           || !wavText.includes('worklet.js' + q)) stale.push('wav-export.js');
+        const vidText = await get(dir + 'video-export.js' + q);
+        if (!vidText.includes('VIDEO_EXPORT_MODULE_VERSION')
+          || !vidText.includes('mp4-muxer.js' + q)) stale.push('video-export.js');
         const verText = await get(dir + 'version.js' + q);
         if (!verText.includes("APP_VERSION = '" + expected + "'")) stale.push('version.js');
         if (!stale.length) return;
@@ -275,5 +521,5 @@ window.addEventListener('load', () => {
   }, 300);
 });
 </script>
-<script type="module" src="app.js?v=v20"></script>
+<script type="module" src="app.js?v=v21"></script>
 </body></html>

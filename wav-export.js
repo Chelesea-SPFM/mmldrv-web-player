@@ -38,7 +38,7 @@
 // file sounds like the mix the user is hearing. The master volume
 // slider is a monitoring control and is NOT baked in.
 
-import { APP_VERSION } from './version.js?v=v20';
+import { APP_VERSION } from './version.js?v=v21';
 
 // Generation marker (v19, 2026-12-25): app.js compares this
 // against its own APP_VERSION at startup and again before every
@@ -71,6 +71,34 @@ export function fadeSecondsFor(totalSeconds) {
   return Math.min(EXPORT_FADE_MAX_SEC, totalSeconds / 4);
 }
 
+// Loop-export budget (v21): generalises the v18 two-loop rule to
+// N loops, shared by the WAV export (app.js) and the video export
+// (src/video-export.js) so both always agree on length. A song
+// whose channels loop at their own ¥ points renders its realtime
+// loop form for [first pass + (loops-1) x loop body] seconds; the
+// loop body starts at the earliest channel loop point and its
+// length comes from the tempo map. The fade (when enabled) covers
+// the last fadeSecondsFor(total) seconds. With the defaults
+// (loops: 2, fade: true) the result is EXACTLY the v18 values.
+// `tickToSecFn` is the compiler's tickToSec (passed in to keep
+// this module free of a compiler import cycle).
+export function loopBudget(song, built, tickToSecFn, { loops = 2, fade = true } = {}) {
+  const loopChans = song.channels.filter(
+    c => c.loopTick !== null && c.loopTick !== undefined && c.totalTicks > c.loopTick);
+  const songSec = tickToSecFn(song, built.totalTicks);
+  if (!loopChans.length)
+    return { hasLoop: false, songSec, spanSec: 0, maxSeconds: null, fadeSeconds: 0, totalSec: songSec };
+  const loopStartTick = Math.min(...loopChans.map(c => c.loopTick));
+  const spanSec = songSec - tickToSecFn(song, loopStartTick);
+  const totalSec = songSec + spanSec * (Math.max(1, loops) - 1);
+  return {
+    hasLoop: true, songSec, spanSec, loopStartTick,
+    maxSeconds: totalSec,
+    fadeSeconds: fade ? fadeSecondsFor(totalSec) : 0,
+    totalSec,
+  };
+}
+
 let engineClassPromise = null;
 
 // Install the minimal AudioWorklet globals worklet.js needs and
@@ -97,7 +125,7 @@ export function loadEngineClass(sampleRate = EXPORT_SAMPLE_RATE) {
       const prevRegister = globalThis.registerProcessor;
       globalThis.registerProcessor = (name, cls) => { captured = cls; };
       try {
-        await import('./worklet.js?v=v20');
+        await import('./worklet.js?v=v21');
       } finally {
         if (prevRegister !== undefined) globalThis.registerProcessor = prevRegister;
         else delete globalThis.registerProcessor;

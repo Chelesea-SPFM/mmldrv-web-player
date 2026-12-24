@@ -14,19 +14,20 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v20';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v20';
-import { highlightText, markSelection } from './editor-highlight.js?v=v20';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v20';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v20';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v20';
-import { APP_VERSION } from './version.js?v=v20';
-import { mixGainsFor } from './mix-gains.js?v=v20';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v20';
-import { encodeSjis } from './sjis-encode.js?v=v20';
-import { createStoreZip } from './zip-store.js?v=v20';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v20';
-import * as wavExportModule from './wav-export.js?v=v20';
+import { tickToSec } from './compiler.js?v=v21';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v21';
+import { highlightText, markSelection } from './editor-highlight.js?v=v21';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v21';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v21';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v21';
+import { APP_VERSION } from './version.js?v=v21';
+import { mixGainsFor } from './mix-gains.js?v=v21';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v21';
+import { encodeSjis } from './sjis-encode.js?v=v21';
+import { createStoreZip } from './zip-store.js?v=v21';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v21';
+import * as wavExportModule from './wav-export.js?v=v21';
+import * as videoExportModule from './video-export.js?v=v21';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -149,22 +150,65 @@ function restoreUserGains(text, song, name, built) {
 }
 const dbToLin = (dbv) => Math.pow(10, dbv / 20);
 const fmtDb = (dbv) => (dbv > 0 ? '+' : dbv < 0 ? '' : '±') + dbv.toFixed(1) + ' dB';
+// Mute / solo (v21, from the approved UI proposal): session-only
+// mixer state layered over the persisted dB offsets. A muted
+// module — or one excluded by another module's solo — has an
+// effective gain of 0 everywhere gains are consumed (live
+// playback AND both exports, which read userGainsForInit).
+const moduleMute = new Set();
+const moduleSolo = new Set();
+function effectiveGainLin(mod) {
+  if (moduleMute.has(mod)) return 0;
+  if (moduleSolo.size && !moduleSolo.has(mod)) return 0;
+  return dbToLin(userGainDb[mod] || 0);
+}
 function userGainsForInit() {
   const out = {};
   if (!current) return out;
   for (const m of current.built.modules) {
-    const v = userGainDb[m.module] || 0;
-    if (v !== 0) out[m.module] = dbToLin(v);
+    const eff = effectiveGainLin(m.module);
+    if (eff !== 1) out[m.module] = eff;
   }
   return out;
 }
 function postModuleGain(mod) {
-  if (node) node.port.postMessage({ type: 'moduleGain', module: mod, gain: dbToLin(userGainDb[mod] || 0) });
+  if (node) node.port.postMessage({ type: 'moduleGain', module: mod, gain: effectiveGainLin(mod) });
+}
+function postAllModuleGains() {
+  if (node && current) for (const m of current.built.modules) postModuleGain(m.module);
+}
+// Live row handles for the mixer (module number -> row parts),
+// rebuilt by renderModuleGains on every load.
+const moduleRows = new Map();
+function meterBase(mod) {
+  // The meter under each slider shows the module's effective gain
+  // position (slider -24..+24 dB mapped to 0..1; silent = 0). The
+  // visual loop modulates it with the live output level.
+  if (effectiveGainLin(mod) === 0) return 0;
+  return Math.max(0, Math.min(1, ((userGainDb[mod] || 0) + 24) / 48));
+}
+function refreshMixerStates() {
+  for (const [mod, r] of moduleRows) {
+    r.row.classList.toggle('muted', effectiveGainLin(mod) === 0);
+    r.mBtn.classList.toggle('mute-on', moduleMute.has(mod));
+    r.sBtn.classList.toggle('solo-on', moduleSolo.has(mod));
+    r.meterFill.style.width = (meterBase(mod) * 100).toFixed(1) + '%';
+  }
 }
 function renderModuleGains() {
   const box = $('moduleGains');
+  moduleRows.clear();
   if (!current) {
     box.innerHTML = '<span class="note">曲を読み込むとモジュールごとに調整できます</span>';
+    return;
+  }
+  if (!current.built.modules.length) {
+    // A song whose modules are ALL unsupported chips (e.g. only
+    // |M1 SCC): built.modules is empty, so there is nothing to
+    // mix. Say so explicitly — up to v20 this left the box blank,
+    // which read as the PREVIOUS song's sliders still being on
+    // screen (field report on the v20 live check).
+    box.innerHTML = '<span class="note">再生対応モジュールがありません（未対応チップのみの曲です）</span>';
     return;
   }
   // Base staging actually in effect for this load (display only).
@@ -174,27 +218,59 @@ function renderModuleGains() {
     const base = staging ? (staging.get(m.module) ?? 1) : 1;
     const row = document.createElement('div');
     row.className = 'mgain';
-    row.innerHTML =
-      `<span class="mgain-name">M${m.module} ${m.chip}</span>` +
-      `<input type="range" min="-24" max="24" step="0.5" value="${userGainDb[m.module] || 0}">` +
-      `<span class="mgain-val">${fmtDb(userGainDb[m.module] || 0)}</span>` +
-      `<span class="mgain-base note">基準 ${current.source === 'preset' ? fmtDb(20 * Math.log10(base)) : '等倍'}</span>`;
-    const slider = row.querySelector('input');
-    const val = row.querySelector('.mgain-val');
+    const name = document.createElement('span');
+    name.className = 'mgain-name';
+    name.textContent = `M${m.module} ${m.chip}`;
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '-24'; slider.max = '24'; slider.step = '0.5';
+    slider.value = String(userGainDb[m.module] || 0);
+    const val = document.createElement('span');
+    val.className = 'mgain-val';
+    val.textContent = fmtDb(userGainDb[m.module] || 0);
+    const mBtn = document.createElement('button');
+    mBtn.className = 'msbtn'; mBtn.textContent = 'M'; mBtn.title = 'ミュート';
+    const sBtn = document.createElement('button');
+    sBtn.className = 'msbtn'; sBtn.textContent = 'S'; sBtn.title = 'ソロ';
+    const baseEl = document.createElement('span');
+    baseEl.className = 'mgain-base note';
+    baseEl.textContent = `基準 ${current.source === 'preset' ? fmtDb(20 * Math.log10(base)) : '等倍'}`;
+    const meter = document.createElement('div');
+    meter.className = 'mgain-meter';
+    const meterFill = document.createElement('i');
+    meter.appendChild(meterFill);
+    row.appendChild(name); row.appendChild(slider); row.appendChild(val);
+    row.appendChild(mBtn); row.appendChild(sBtn);
+    row.appendChild(baseEl); row.appendChild(meter);
     slider.addEventListener('input', () => {
       userGainDb[m.module] = parseFloat(slider.value);
       val.textContent = fmtDb(userGainDb[m.module]);
       saveUserGains();
       postModuleGain(m.module); // live: reaches the worklet mixer immediately
+      refreshMixerStates();
     });
+    mBtn.addEventListener('click', () => {
+      if (moduleMute.has(m.module)) moduleMute.delete(m.module); else moduleMute.add(m.module);
+      refreshMixerStates();
+      postAllModuleGains();
+    });
+    sBtn.addEventListener('click', () => {
+      if (moduleSolo.has(m.module)) moduleSolo.delete(m.module); else moduleSolo.add(m.module);
+      refreshMixerStates();
+      postAllModuleGains();
+    });
+    moduleRows.set(m.module, { row, slider, val, meterFill, mBtn, sBtn });
     box.appendChild(row);
   }
+  refreshMixerStates();
 }
 wire('resetGains', 'click', () => {
   for (const k of Object.keys(userGainDb)) delete userGainDb[k];
+  moduleMute.clear();
+  moduleSolo.clear();
   saveUserGains(); // forgets this song's saved balance too
   renderModuleGains();
-  if (node && current) for (const m of current.built.modules) postModuleGain(m.module);
+  postAllModuleGains();
 });
 
 function log(msg) { $('log').textContent += msg + '\n'; $('log').scrollTop = 1e9; }
@@ -777,6 +853,75 @@ try {
   log('⚠ 別窓リモコンを開始できませんでした: ' + e.message);
 }
 
+// ---------- console track head / seek loop region / monitor (v21) --
+let monitorTimeline = [];
+let monitorCells = [];
+function songLoopBudget(loops, fade) {
+  if (!current || typeof wavExportModule.loopBudget !== 'function') return null;
+  return wavExportModule.loopBudget(current.song, current.built, tickToSec, { loops, fade });
+}
+function updateTrackHead() {
+  const fn = $('songFileName'), ti = $('songTitle'), me = $('songMeta'), ch = $('songChips');
+  const loopEl = $('seekLoop'), markEl = $('seekMark');
+  const mon = $('chanMonitor');
+  if (!current) {
+    if (fn) fn.textContent = 'NO SONG LOADED';
+    if (ti) ti.textContent = 'WEB版MMLDRV';
+    if (me) me.textContent = 'MMLを読み込むとここに曲情報が出ます';
+    if (ch) ch.innerHTML = '';
+    if (loopEl) loopEl.style.display = 'none';
+    if (markEl) markEl.style.display = 'none';
+    monitorTimeline = []; monitorCells = [];
+    if (mon) mon.innerHTML = '<span class="note">曲を読み込むと発音モニターが出ます</span>';
+    updateExportSpecs();
+    return;
+  }
+  const { song, built } = current;
+  if (fn) fn.textContent = current.name;
+  if (ti) ti.textContent = song.title || current.name;
+  const tempo = song.tempoMap && song.tempoMap.length ? song.tempoMap[0].tempo : null;
+  if (me) me.textContent =
+    `${built.channelOps.length}ch 使用（全${song.channels.length}ch）${tempo ? ` · テンポ ${tempo}` : ''} · ${built.totalTicks.toLocaleString()} tick`;
+  const budget = songLoopBudget(1, false);
+  if (ch) {
+    let chips = built.modules.map(m => `<span class="tchip">M${m.module} <b>${m.chip}</b></span>`).join('');
+    if (budget && budget.hasLoop)
+      chips += `<span class="tchip">LOOP <b>${fmtSec(tickToSec(song, budget.loopStartTick))}</b></span>`;
+    ch.innerHTML = chips;
+  }
+  if (loopEl && markEl) {
+    if (budget && budget.hasLoop && built.totalTicks > 0) {
+      const from = budget.loopStartTick / built.totalTicks * 100;
+      loopEl.style.display = 'block';
+      loopEl.style.left = from + '%';
+      loopEl.style.width = (100 - from) + '%';
+      markEl.style.display = 'block';
+      markEl.style.left = from + '%';
+    } else {
+      loopEl.style.display = 'none';
+      markEl.style.display = 'none';
+    }
+  }
+  monitorTimeline = typeof videoExportModule.buildChannelTimeline === 'function'
+    ? videoExportModule.buildChannelTimeline(song, built) : [];
+  monitorCells = [];
+  if (mon) {
+    mon.innerHTML = '';
+    if (!monitorTimeline.length) {
+      mon.innerHTML = '<span class="note">発音モニター対象のチャンネルがありません</span>';
+    } else {
+      for (const t of monitorTimeline) {
+        const d = document.createElement('div');
+        d.className = 'chcell' + (t.pcm ? ' pcm' : '');
+        d.title = `M${t.module} ch${t.ch}`;
+        mon.appendChild(d);
+        monitorCells.push(d);
+      }
+    }
+  }
+  updateExportSpecs();
+}
+
 // ---------- diagnostics / info rendering ----------
 // Store keys of the samples the CURRENT song actually uses
 // (references resolved ok, plus the real file behind a .wav twin),
@@ -810,6 +955,7 @@ function renderInfo() {
     $('sampleList').innerHTML = storeListItems().join('');
     $('play').disabled = true;
     renderModuleGains();
+    updateTrackHead();
     return;
   }
   const { song, built } = current;
@@ -843,7 +989,12 @@ function renderInfo() {
   $('play').disabled = false;
   $('pos').textContent = `0:00.0 / ${fmtSec(tickToSec(song, built.totalTicks))}（tick 0 / ${built.totalTicks}）`;
   $('progFill').style.width = '0%';
+  const knob = $('seekKnob');
+  if (knob) knob.style.left = '0%';
+  const bt = $('barTick');
+  if (bt) bt.textContent = 'BAR 001 · TICK 0';
   renderModuleGains();
+  updateTrackHead();
 }
 
 function refreshSamples() {
@@ -875,6 +1026,8 @@ function loadMMLText(text, name, source) {
     return { ok: false, error: e.message, errorLine: e.line || null };
   }
   restoreUserGains(text, compiled.song, name, compiled.built);
+  moduleMute.clear(); // mute/solo are session state, reset per load
+  moduleSolo.clear();
   current = {
     name, source,
     song: compiled.song, built: compiled.built,
@@ -974,6 +1127,22 @@ async function loadPresets() {
   }
 }
 
+wire('loadDemo', 'click', async () => {
+  try {
+    const text = await (await fetch('demo.mml')).text();
+    editorFileName = 'demo.mml'; // demo.mml is UTF-8 (fetch().text())
+    editorEncoding = 'utf-8';
+    renderEditorFileName();
+    ta.value = text;
+    renderEditor();
+    if (editorSync) editorSync.notifyEdit(text, { fileName: editorFileName, encoding: editorEncoding });
+    loadMMLText(text, 'デモMML', 'paste');
+  } catch (e) {
+    log('⚠ デモ読込失敗: ' + e.message);
+    $('status').textContent = 'デモの読み込みに失敗しました';
+  }
+});
+
 // ---------- input wiring ----------
 // One shared path for the file picker and every drop target: the
 // first MML-classified file goes into the editor (its name and
@@ -1010,21 +1179,6 @@ async function loadFiles(files) {
 wire('loadText', 'click', () => {
   if (IS_POPUP) { remoteCommand('load'); return; }
   loadFromEditor();
-});
-wire('loadDemo', 'click', async () => {
-  try {
-    const text = await (await fetch('demo.mml')).text();
-    editorFileName = 'demo.mml'; // demo.mml is UTF-8 (fetch().text())
-    editorEncoding = 'utf-8';
-    renderEditorFileName();
-    ta.value = text;
-    renderEditor();
-    if (editorSync) editorSync.notifyEdit(text, { fileName: editorFileName, encoding: editorEncoding });
-    loadMMLText(text, 'デモMML', 'paste');
-  } catch (e) {
-    log('⚠ デモ読込失敗: ' + e.message);
-    $('status').textContent = 'デモの読み込みに失敗しました';
-  }
 });
 wire('mmlFile', 'change', async (e) => {
   const files = [...e.target.files];
@@ -1092,12 +1246,19 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v20');
+  await ctx.audioWorklet.addModule('worklet.js?v=v21');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
   node.connect(gainNode);
-  gainNode.connect(ctx.destination);
+  // Analyser tap for the console spectrum / preview (v21): the
+  // analyser is a pass-through, so the audible path is unchanged
+  // (gain -> analyser -> destination).
+  analyserNode = ctx.createAnalyser();
+  analyserNode.fftSize = 2048;
+  analyserNode.smoothingTimeConstant = 0.75;
+  gainNode.connect(analyserNode);
+  analyserNode.connect(ctx.destination);
   node.port.onmessage = (e) => {
     const d = e.data;
     if (d.type === 'ready' && current) current.totalSec = d.totalSec;
@@ -1107,12 +1268,24 @@ async function ensureNode() {
       $('status').textContent = '再生中…';
       $('pos').textContent = `${fmtSec(d.sec)} / ${fmtSec(total)}（tick ${tick} / ${current.built.totalTicks}）`;
       $('progFill').style.width = total > 0 ? Math.min(100, d.sec / total * 100) + '%' : '0%';
+      const knob = $('seekKnob');
+      if (knob) knob.style.left = (total > 0 ? Math.min(100, d.sec / total * 100) : 0) + '%';
+      const bt = $('barTick');
+      if (bt) bt.textContent = `BAR ${String(Math.floor(tick / 768) + 1).padStart(3, '0')} · TICK ${tick.toLocaleString()}`;
+      vis.baseSec = d.sec;
+      vis.baseAt = performance.now();
     }
     if (d.type === 'ended') {
       $('status').textContent = '終了';
+      stopVisuals('STOPPED');
       if (editorRemote) editorRemote.broadcastPlayState({ playing: false, ended: true });
     }
-    if (d.type === 'looped') log('↩ ループしました');
+    if (d.type === 'looped') {
+      log('↩ ループしました');
+      loopCounter++;
+      const lc = $('loopCount');
+      if (lc) lc.textContent = `LOOP ×${loopCounter}`;
+    }
     if (d.type === 'missing') log('⚠ サンプル未デコード: ' + d.file);
     if (d.type === 'note') log('ℹ ' + d.msg);
   };
@@ -1131,11 +1304,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v20')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v21')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v20')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v21')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -1155,7 +1328,9 @@ async function startPlayback() {
   });
   node.port.postMessage({ type: 'play' });
   $('status').textContent = '再生中…';
+  startVisuals();
   const audioState = ctx.state;
+  if (audioState !== 'running') setPlayState('PAUSED');
   if (audioState !== 'running')
     log('⚠ ブラウザの自動再生制限で音が出ていません（この画面を一度クリックすると再生されます）');
   if (editorRemote)
@@ -1165,11 +1340,192 @@ async function startPlayback() {
 function stopPlayback() {
   if (node) node.port.postMessage({ type: 'stop' });
   $('status').textContent = '停止';
+  stopVisuals('STOPPED');
   if (editorRemote) editorRemote.broadcastPlayState({ playing: false });
 }
 wire('play', 'click', () => { startPlayback(); });
 wire('stop', 'click', () => { stopPlayback(); });
-wire('vol', 'input', () => { if (gainNode) gainNode.gain.value = $('vol').value / 100; });
+wire('vol', 'input', () => {
+  const v = $('vol').value;
+  if (gainNode) gainNode.gain.value = v / 100;
+  const vv = $('volVal');
+  if (vv) vv.textContent = v + '%';
+  const mm = $('masterMeter');
+  if (mm && !vis.playing) mm.style.width = v + '%';
+});
+
+// ---------- console visuals (v21) ----------
+// Live spectrum (AnalyserNode tapped off the master gain — see
+// ensureNode), the channel monitor (compiled note timeline vs
+// the progress clock) and the export-panel preview canvas, all
+// driven by one rAF loop while playing. The progress messages
+// re-base the clock (vis.baseSec/baseAt); between them the loop
+// interpolates, so the monitor moves smoothly even though the
+// worklet reports position only a few times a second. Nothing
+// here touches the audio path.
+let analyserNode = null;
+const vis = { playing: false, raf: 0, baseSec: 0, baseAt: 0, lastPreview: 0 };
+let loopCounter = 0;
+function visSec() {
+  return vis.baseSec + (vis.playing ? (performance.now() - vis.baseAt) / 1000 : 0);
+}
+function setPlayState(s) {
+  const el = $('playState');
+  if (el) el.textContent = s;
+  const w = $('playStateWrap');
+  if (w) w.classList.toggle('playing', s === 'PLAYING');
+}
+function canvasCtx(id) {
+  const el = $(id);
+  if (!el || typeof el.getContext !== 'function') return null;
+  try { return el.getContext('2d'); } catch { return null; }
+}
+function analyserBands() {
+  const out = new Float32Array(64);
+  if (!analyserNode || !ctx) return out;
+  const data = new Uint8Array(analyserNode.frequencyBinCount);
+  analyserNode.getByteFrequencyData(data);
+  const sr = ctx.sampleRate;
+  for (let b = 0; b < 64; b++) {
+    const f0 = 30 * Math.pow(16000 / 30, b / 64);
+    const f1 = 30 * Math.pow(16000 / 30, (b + 1) / 64);
+    const k0 = Math.max(1, Math.floor(f0 * analyserNode.fftSize / sr));
+    const k1 = Math.min(data.length - 1, Math.max(k0, Math.floor(f1 * analyserNode.fftSize / sr)));
+    let peak = 0;
+    for (let k = k0; k <= k1; k++) if (data[k] > peak) peak = data[k];
+    out[b] = peak / 255;
+  }
+  return out;
+}
+function analyserWave() {
+  const cols = 256;
+  const min = new Float32Array(cols), max = new Float32Array(cols);
+  if (!analyserNode) return { min, max };
+  const data = new Uint8Array(analyserNode.fftSize);
+  analyserNode.getByteTimeDomainData(data);
+  for (let c = 0; c < cols; c++) {
+    const a = Math.floor(data.length * c / cols);
+    const b = Math.max(a + 1, Math.floor(data.length * (c + 1) / cols));
+    let lo = 0, hi = 0;
+    for (let i = a; i < b; i++) {
+      const s = (data[i] - 128) / 128;
+      if (s < lo) lo = s;
+      if (s > hi) hi = s;
+    }
+    min[c] = lo; max[c] = hi;
+  }
+  return { min, max };
+}
+function drawSpectrumCanvas(bands) {
+  const g = canvasCtx('spectrumCanvas');
+  if (!g) return;
+  const W = 880, H = 296;
+  g.fillStyle = '#070a0f';
+  g.fillRect(0, 0, W, H);
+  g.strokeStyle = 'rgba(255,255,255,0.05)';
+  for (let q = 1; q < 4; q++) {
+    const y = H * q / 4;
+    g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke();
+  }
+  const grad = g.createLinearGradient(0, H, 0, 0);
+  grad.addColorStop(0, '#0e7d72');
+  grad.addColorStop(0.65, '#2fe6cf');
+  grad.addColorStop(1, '#ffb454');
+  g.fillStyle = grad;
+  const n = 64, bw = W / n;
+  for (let b = 0; b < n; b++) {
+    const v = bands ? bands[b] : 0;
+    const h = Math.max(3, v * H * 0.96);
+    g.fillRect(b * bw + bw * 0.18, H - h, bw * 0.64, h);
+  }
+}
+function updateMonitor(tick) {
+  if (!monitorCells.length || typeof videoExportModule.channelStatesAt !== 'function') return;
+  const states = tick >= 0 && current
+    ? videoExportModule.channelStatesAt(monitorTimeline, tick) : null;
+  monitorCells.forEach((cell, i) => {
+    const t = monitorTimeline[i];
+    const s = states ? states[i] : null;
+    cell.className = 'chcell' + (t && t.pcm ? ' pcm' : '')
+      + (s && s.on ? ' on' : '') + (s && s.on && s.hot ? ' hot' : '');
+  });
+}
+function drawPreviewFrame() {
+  const g = canvasCtx('videoPreview');
+  if (!g || typeof videoExportModule.drawVideoFrame !== 'function') return;
+  const W = 640, H = 360;
+  const sec = current ? visSec() : 0;
+  const total = current ? (current.totalSec || tickToSec(current.song, current.built.totalTicks)) : 0;
+  const view = {
+    style: expState.style,
+    title: current ? (current.song.title || current.name) : 'WEB版MMLDRV',
+    fileName: current ? current.name : '',
+    timeText: `${fmtSec(sec)} / ${fmtSec(total)}`,
+    loopText: '',
+    progress: total > 0 ? Math.min(1, sec / total) : 0,
+    loopFrom: null,
+  };
+  if (current) {
+    const b = songLoopBudget(1, false);
+    if (b && b.hasLoop) {
+      view.loopFrom = total > 0 ? tickToSec(current.song, b.loopStartTick) / total : null;
+      view.loopText = `LOOP x${expState.loops}`;
+    }
+  }
+  if (expState.style === 'wave') view.wave = analyserWave();
+  else if (expState.style === 'grid') {
+    view.channels = current && typeof videoExportModule.channelStatesAt === 'function'
+      ? videoExportModule.channelStatesAt(monitorTimeline, secToTick(current.song, Math.min(sec, total)))
+      : [];
+  } else view.bands = analyserBands();
+  videoExportModule.drawVideoFrame(g, W, H, view);
+}
+function drawIdleVisuals() {
+  drawSpectrumCanvas(null);
+  drawPreviewFrame();
+}
+function visLoop() {
+  if (!vis.playing) return;
+  const bands = analyserBands();
+  drawSpectrumCanvas(bands);
+  let level = 0;
+  for (let b = 0; b < 64; b++) if (bands[b] > level) level = bands[b];
+  if (current) {
+    const total = current.totalSec || tickToSec(current.song, current.built.totalTicks);
+    updateMonitor(secToTick(current.song, Math.min(visSec(), total)));
+  }
+  for (const [mod, r] of moduleRows)
+    r.meterFill.style.width = (meterBase(mod) * (0.25 + 0.75 * level) * 100).toFixed(1) + '%';
+  const mm = $('masterMeter');
+  if (mm) mm.style.width = (($('vol').value) * (0.2 + 0.8 * level)).toFixed(1) + '%';
+  const now = performance.now();
+  if (now - vis.lastPreview > 66) { // preview at ~15 fps is enough
+    vis.lastPreview = now;
+    drawPreviewFrame();
+  }
+  vis.raf = requestAnimationFrame(visLoop);
+}
+function startVisuals() {
+  vis.playing = true;
+  vis.baseSec = 0;
+  vis.baseAt = performance.now();
+  loopCounter = 0;
+  const lc = $('loopCount');
+  if (lc) lc.textContent = '';
+  setPlayState('PLAYING');
+  cancelAnimationFrame(vis.raf);
+  vis.raf = requestAnimationFrame(visLoop);
+}
+function stopVisuals(state) {
+  vis.playing = false;
+  cancelAnimationFrame(vis.raf);
+  setPlayState(state || 'STOPPED');
+  updateMonitor(-1);
+  refreshMixerStates();
+  const mm = $('masterMeter');
+  if (mm) mm.style.width = $('vol').value + '%';
+  drawIdleVisuals();
+}
 
 // ---------- WAV export (v17, user request 2026-12-24;
 // v18: loop songs export as 2 loops + fade-out) ----------
@@ -1211,6 +1567,39 @@ function wavExportStale() {
   return wavExportModule.WAV_EXPORT_MODULE_VERSION !== APP_VERSION
     || typeof wavExportModule.renderSongToWav !== 'function';
 }
+// WASM byte fetch shared by both exports (cached on ensureNode,
+// exactly like startPlayback): the engine cannot fetch inside
+// the worklet scope, and the offline renderers need the bytes in
+// the init message just the same.
+async function fetchWasmBytes() {
+  if (!ensureNode.wasmBinary) {
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v21')).arrayBuffer(); }
+    catch { ensureNode.wasmBinary = null; }
+  }
+  if (!ensureNode.fmgenWasmBinary) {
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v21')).arrayBuffer(); }
+    catch { ensureNode.fmgenWasmBinary = null; }
+  }
+}
+// The init message both exports send — the SAME one startPlayback
+// sends, current module gains (mute/solo included) and all.
+function buildExportInit(loopsBool) {
+  return {
+    type: 'init',
+    modules: current.built.modules,
+    channels: workletChannels(current.song, current.built, { loops: loopsBool }),
+    setupOps: current.built.setupOps,
+    tempoMap: current.built.tempoMap,
+    totalTicks: current.built.totalTicks,
+    samples: workletSamples(current.sampleData),
+    missingSamples: current.missing,
+    wasmBinary: ensureNode.wasmBinary || undefined,
+    fmgenWasmBinary: ensureNode.fmgenWasmBinary || undefined,
+    fmCore: ($('fmcore') && $('fmcore').value) || 'fmgen',
+    neutralMix: current.source !== 'preset',
+    moduleGains: userGainsForInit(),
+  };
+}
 async function exportWavFile() {
   if (exportingWav) return;
   if (!current) { log('⚠ 書き出す曲が読み込まれていません'); return; }
@@ -1223,88 +1612,236 @@ async function exportWavFile() {
   const btn = $('exportWav');
   if (btn) btn.disabled = true;
   try {
-    // Same WASM byte cache as startPlayback (fetched here if
-    // playback has not run yet); the engine cannot fetch inside
-    // the worklet scope, and the offline renderer needs the bytes
-    // in the init message just the same.
-    if (!ensureNode.wasmBinary) {
-      try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v20')).arrayBuffer(); }
-      catch { ensureNode.wasmBinary = null; }
-    }
-    if (!ensureNode.fmgenWasmBinary) {
-      try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v20')).arrayBuffer(); }
-      catch { ensureNode.fmgenWasmBinary = null; }
-    }
-    const loopChans = current.song.channels.filter(
-      c => c.loopTick !== null && c.loopTick !== undefined && c.totalTicks > c.loopTick);
-    const hasLoop = loopChans.length > 0;
-    // Two loops (v18): the first pass plus one more pass of the
-    // loop body. The loop body starts at the earliest channel
-    // loop point; its length in seconds comes from the tempo map,
-    // and the engine renders its genuine per-channel loop form
-    // for exactly that span. The fade-out covers the last
-    // fadeSec of the span (see wav-export.js for the cap rule).
+    await fetchWasmBytes();
+    // Loop budget (v21): the export panel's loop count / fade
+    // settings, computed by wav-export.js loopBudget — the same
+    // helper the video export uses, so both agree on length.
+    // The defaults (2 loops, fade on) reproduce the v18 form
+    // exactly: first pass + one loop body, fade over the last
+    // fadeSecondsFor(total) seconds.
+    const budget = wavExportModule.loopBudget(
+      current.song, current.built, tickToSec,
+      { loops: expState.loops, fade: expState.fade });
+    const hasLoop = budget.hasLoop;
     let loopOpt = {};
     if (hasLoop) {
-      const loopStartTick = Math.min(...loopChans.map(c => c.loopTick));
-      const songSec = tickToSec(current.song, current.built.totalTicks);
-      const spanSec = songSec - tickToSec(current.song, loopStartTick);
-      const totalSec = songSec + spanSec;
-      const fadeSec = wavExportModule.fadeSecondsFor(totalSec);
-      loopOpt = { loops: true, maxSeconds: totalSec, fadeSeconds: fadeSec, expectedSec: totalSec };
-      log(`💾 WAV書き出しを開始: ${current.name}（2ループ分＋末尾フェードアウト ${fadeSec.toFixed(1)} 秒、モジュール別ボリュームを反映／音量スライダーは含みません）`);
+      loopOpt = { loops: true, maxSeconds: budget.maxSeconds, fadeSeconds: budget.fadeSeconds, expectedSec: budget.totalSec };
+      log(`💾 WAV書き出しを開始: ${current.name}（${expState.loops}ループ分${budget.fadeSeconds > 0 ? `＋末尾フェードアウト ${budget.fadeSeconds.toFixed(1)} 秒` : '・フェードアウトなし'}、モジュール別ボリュームを反映／音量スライダーは含みません）`);
     } else {
       log(`💾 WAV書き出しを開始: ${current.name}（1パス分＋余韻、モジュール別ボリュームを反映／音量スライダーは含みません）`);
     }
     $('status').textContent = 'WAV書き出し中…';
     const result = await wavExportModule.renderSongToWav({
-      init: {
-        type: 'init',
-        modules: current.built.modules,
-        channels: workletChannels(current.song, current.built, { loops: loopOpt.loops === true }),
-        setupOps: current.built.setupOps,
-        tempoMap: current.built.tempoMap,
-        totalTicks: current.built.totalTicks,
-        samples: workletSamples(current.sampleData),
-        missingSamples: current.missing,
-        wasmBinary: ensureNode.wasmBinary || undefined,
-        fmgenWasmBinary: ensureNode.fmgenWasmBinary || undefined,
-        fmCore: ($('fmcore') && $('fmcore').value) || 'fmgen',
-        neutralMix: current.source !== 'preset',
-        moduleGains: userGainsForInit(),
-      },
+      init: buildExportInit(loopOpt.loops === true),
       maxSeconds: loopOpt.maxSeconds,
       fadeSeconds: loopOpt.fadeSeconds,
       onProgress: (r) => {
-        $('progFill').style.width = Math.floor(r * 100) + '%';
+        setExportProgress(r, `WAV書き出し中… ${Math.floor(r * 100)}%`);
         $('status').textContent = `WAV書き出し中… ${Math.floor(r * 100)}%`;
       },
     });
     const name = exportFileBase() + '.wav';
     downloadBlob(new Blob([result.bytes], { type: 'audio/wav' }), name);
     // Result sanity (v19): a loop export must actually BE the
-    // budgeted 2-loop length. If the numbers disagree, say so
-    // loudly instead of printing a success line over a short
-    // file — that mismatch is how a stale module would show up.
+    // budgeted length. If the numbers disagree, say so loudly
+    // instead of printing a success line over a short file —
+    // that mismatch is how a stale module would show up.
     if (hasLoop && (result.twoLoops !== true || Math.abs(result.seconds - loopOpt.expectedSec) > 0.25)) {
-      log(`⚠ WAVを書き出しましたが、長さが2ループ分の想定（${loopOpt.expectedSec.toFixed(1)} 秒）と違う ${result.seconds.toFixed(1)} 秒でした: ${name} — 古いモジュールが混ざっている可能性があります。全ファイルをアップロードし直し、Ctrl+Shift+R で再読み込みしてから書き出し直してください`);
+      log(`⚠ WAVを書き出しましたが、長さが${expState.loops}ループ分の想定（${loopOpt.expectedSec.toFixed(1)} 秒）と違う ${result.seconds.toFixed(1)} 秒でした: ${name} — 古いモジュールが混ざっている可能性があります。全ファイルをアップロードし直し、Ctrl+Shift+R で再読み込みしてから書き出し直してください`);
       $('status').textContent = 'WAV書き出し完了（長さに警告あり）';
     } else {
       log(hasLoop
-        ? `⬇ WAVを書き出しました: ${name}（${result.seconds.toFixed(1)} 秒＝2ループ分（1パス ${result.songSeconds.toFixed(1)} 秒）・末尾 ${result.fadeSeconds.toFixed(1)} 秒フェードアウト / 44.1kHz ステレオ 16bit / ${(result.bytes.length / 1024).toFixed(0)} KB / ピーク ${result.peak.toFixed(3)}）`
+        ? `⬇ WAVを書き出しました: ${name}（${result.seconds.toFixed(1)} 秒＝${expState.loops}ループ分（1パス ${result.songSeconds.toFixed(1)} 秒）${result.fadeSeconds > 0 ? `・末尾 ${result.fadeSeconds.toFixed(1)} 秒フェードアウト` : '・フェードアウトなし'} / 44.1kHz ステレオ 16bit / ${(result.bytes.length / 1024).toFixed(0)} KB / ピーク ${result.peak.toFixed(3)}）`
         : `⬇ WAVを書き出しました: ${name}（${result.seconds.toFixed(1)} 秒＝曲 ${result.songSeconds.toFixed(1)} 秒＋余韻 / 44.1kHz ステレオ 16bit / ${(result.bytes.length / 1024).toFixed(0)} KB / ピーク ${result.peak.toFixed(3)}）`);
       $('status').textContent = 'WAV書き出し完了';
     }
+    setExportProgress(1, `完了: ${name}`);
   } catch (e) {
     log('⚠ WAV書き出し失敗: ' + (e && e.message || e));
     $('status').textContent = 'WAV書き出しに失敗しました';
+    setExportProgress(0, 'WAV書き出しに失敗しました');
   } finally {
     exportingWav = false;
     if (btn) btn.disabled = false;
-    $('progFill').style.width = '0%';
   }
 }
 wire('exportWav', 'click', () => { exportWavFile(); });
+
+// ---------- export panel (v21, from the approved UI proposal) --
+// One shared state for the panel's LOOP / FADE controls: the
+// video (MP4) and audio (WAV) tabs drive the same values, and
+// both exports read them, so the two files always agree on
+// length. Defaults (2 loops, fade on) are exactly the v18 WAV
+// form the user confirmed.
+const expState = { tab: 'video', res: 'fhd', style: 'spectrum', fps: 60, loops: 2, fade: true };
+const EXP_RES = { fhd: [1920, 1080, 'FullHD'], hd: [1280, 720, 'HD'] };
+function fmtMB(bytes) { return '約 ' + Math.max(1, Math.round(bytes / 1e6)) + ' MB'; }
+function updateExportSpecs() {
+  const [w, h, resLabel] = EXP_RES[expState.res] || EXP_RES.fhd;
+  const pvR = $('pvResBadge');
+  if (pvR) pvR.textContent = `${w} × ${h}`;
+  const pvS = $('pvStyleBadge');
+  if (pvS && videoExportModule.VIDEO_STYLE_LABELS)
+    pvS.textContent = videoExportModule.VIDEO_STYLE_LABELS[expState.style] || '';
+  const vSpec = $('videoSpec'), aSpec = $('audioSpec');
+  let lenText = '—', vSize = '—', aSize = '—';
+  if (current) {
+    const b = songLoopBudget(expState.loops, expState.fade);
+    if (b) {
+      const seconds = b.hasLoop ? b.totalSec : b.songSec;
+      lenText = b.hasLoop
+        ? `${fmtSec(b.totalSec)}（${expState.loops}ループ${b.fadeSeconds > 0 ? `＋フェード ${b.fadeSeconds.toFixed(1)}秒` : ''}）`
+        : `約 ${fmtSec(b.songSec)}（1パス＋余韻）`;
+      const vbps = typeof videoExportModule.videoBitrateFor === 'function'
+        ? videoExportModule.videoBitrateFor(w, h, expState.fps) : 8000000;
+      vSize = fmtMB((vbps + 192000) * seconds / 8);
+      aSize = fmtMB(seconds * 44100 * 4 + 44);
+    }
+  }
+  if (vSpec) vSpec.innerHTML =
+    `<div><span>解像度</span><b>${w} × ${h} (${resLabel})</b></div>` +
+    `<div><span>長さ</span><b>${lenText}</b></div>` +
+    `<div><span>音声</span><b>AAC 192kbps / 44.1kHz</b></div>` +
+    `<div><span>想定サイズ</span><b>${vSize}</b></div>`;
+  if (aSpec) aSpec.innerHTML =
+    `<div><span>長さ</span><b>${lenText}</b></div>` +
+    `<div><span>想定サイズ</span><b>${aSize}</b></div>`;
+}
+function setExportProgress(ratio, text) {
+  const wrap = $('expProgWrap');
+  if (wrap) wrap.style.display = '';
+  const fill = $('expProgFill');
+  if (fill) fill.style.width = Math.floor(Math.max(0, Math.min(1, ratio)) * 100) + '%';
+  const st = $('expStatus');
+  if (st && text) st.textContent = text;
+}
+function setExpTab(tab) {
+  expState.tab = tab;
+  const v = $('videoPane'), a = $('audioPane');
+  if (v) v.style.display = tab === 'video' ? '' : 'none';
+  if (a) a.style.display = tab === 'audio' ? '' : 'none';
+  const tv = $('expTabVideo'), tb = $('expTabAudio');
+  if (tv) tv.classList.toggle('on', tab === 'video');
+  if (tb) tb.classList.toggle('on', tab === 'audio');
+}
+wire('expTabVideo', 'click', () => setExpTab('video'));
+wire('expTabAudio', 'click', () => setExpTab('audio'));
+function segWire(selector, fn) {
+  document.querySelectorAll(selector).forEach(btn =>
+    btn.addEventListener('click', () => fn(btn)));
+}
+function segSelect(selector, pred) {
+  document.querySelectorAll(selector).forEach(btn =>
+    btn.classList.toggle('on', !!pred(btn)));
+}
+segWire('#resSeg button', (btn) => {
+  expState.res = btn.dataset.res || 'fhd';
+  segSelect('#resSeg button', b => b === btn);
+  updateExportSpecs();
+});
+segWire('#styleSeg button', (btn) => {
+  expState.style = btn.dataset.style || 'spectrum';
+  segSelect('#styleSeg button', b => b === btn);
+  updateExportSpecs();
+  drawPreviewFrame();
+});
+segWire('#fpsSeg button', (btn) => {
+  expState.fps = parseInt(btn.dataset.fps, 10) || 60;
+  segSelect('#fpsSeg button', b => b === btn);
+  updateExportSpecs();
+});
+segWire('.loopSeg button', (btn) => {
+  expState.loops = parseInt(btn.dataset.loops, 10) || 2;
+  segSelect('.loopSeg button', b => b.dataset.loops === btn.dataset.loops);
+  updateExportSpecs();
+});
+document.querySelectorAll('.fadeToggle').forEach(t =>
+  t.addEventListener('change', () => {
+    expState.fade = !!t.checked;
+    document.querySelectorAll('.fadeToggle').forEach(x => { x.checked = expState.fade; });
+    updateExportSpecs();
+  }));
+// WebCodecs gate (v21): without VideoEncoder/AudioEncoder the
+// video export cannot run. Say so in the panel and disable the
+// button — the player itself is unaffected.
+if (typeof videoExportModule.webCodecsAvailable !== 'function'
+  || !videoExportModule.webCodecsAvailable()) {
+  const un = $('videoUnavailable');
+  if (un) un.style.display = '';
+  const bv = $('exportVideo');
+  if (bv) bv.disabled = true;
+}
+
+// ---------- video (MP4) export (v21) ----------
+let exportingVideo = false;
+let exportCancelFlag = false;
+// Generation guard, same pattern as the WAV one (v19): a stale
+// video-export module must abort loudly, never produce a
+// plausible-looking wrong file.
+function videoExportStale() {
+  return videoExportModule.VIDEO_EXPORT_MODULE_VERSION !== APP_VERSION
+    || typeof videoExportModule.exportSongToMp4 !== 'function';
+}
+async function exportVideoFile() {
+  if (exportingVideo) return;
+  if (!current) { log('⚠ 書き出す曲が読み込まれていません'); return; }
+  if (videoExportStale()) {
+    log(`⚠ 動画書き出しを中止しました: 書き出しモジュールが古い版です（このページは ${APP_VERSION}、モジュールは ${videoExportModule.VIDEO_EXPORT_MODULE_VERSION || '不明'}）。全ファイルをアップロードし直し、Ctrl+Shift+R で再読み込みしてください`);
+    $('status').textContent = '動画書き出しを中止しました（モジュールの版が混ざっています）';
+    return;
+  }
+  if (!videoExportModule.webCodecsAvailable()) {
+    log('⚠ このブラウザでは WebCodecs が使えないため、動画書き出しはできません');
+    $('status').textContent = '動画書き出しはこのブラウザでは使えません';
+    return;
+  }
+  exportingVideo = true;
+  exportCancelFlag = false;
+  const btn = $('exportVideo');
+  if (btn) btn.disabled = true;
+  try {
+    await fetchWasmBytes();
+    const [w, h] = EXP_RES[expState.res] || EXP_RES.fhd;
+    setExportProgress(0, 'レンダリング準備中…');
+    $('status').textContent = '動画書き出し中…';
+    log(`🎬 動画書き出しを開始: ${current.name}（${w}×${h} / ${expState.fps}fps / スタイル ${expState.style} / ${expState.loops}ループ${expState.fade ? '＋フェードアウト' : ''}、モジュール別ボリュームを反映／音量スライダーは含みません）`);
+    const result = await videoExportModule.exportSongToMp4({
+      init: buildExportInit(true),
+      song: current.song, built: current.built,
+      options: {
+        width: w, height: h, fps: expState.fps, style: expState.style,
+        loopCount: expState.loops, fadeOn: expState.fade,
+        title: current.song.title || current.name, fileName: current.name,
+      },
+      onProgress: (r) => {
+        setExportProgress(r, `レンダリング中… ${Math.floor(r * 100)}%`);
+        $('status').textContent = `動画書き出し中… ${Math.floor(r * 100)}%`;
+      },
+      shouldCancel: () => exportCancelFlag,
+    });
+    if (result.cancelled) {
+      log('ℹ 動画書き出しをキャンセルしました');
+      setExportProgress(0, 'キャンセルしました');
+      $('status').textContent = '動画書き出しをキャンセルしました';
+      return;
+    }
+    const name = exportFileBase()
+      + `_${expState.res === 'fhd' ? 'FullHD' : 'HD'}_${expState.fps}fps.mp4`;
+    downloadBlob(new Blob([result.data], { type: 'video/mp4' }), name);
+    log(`⬇ MP4を書き出しました: ${name}（${result.seconds.toFixed(1)} 秒 / ${w}×${h} ${expState.fps}fps / ${(result.data.length / 1e6).toFixed(1)} MB / 映像 ${result.videoSamples} サンプル・音声 ${result.audioSamples} サンプル）`);
+    setExportProgress(1, `完了: ${name}`);
+    $('status').textContent = '動画書き出し完了';
+  } catch (e) {
+    log('⚠ 動画書き出し失敗: ' + (e && e.message || e));
+    setExportProgress(0, '動画書き出しに失敗しました');
+    $('status').textContent = '動画書き出しに失敗しました';
+  } finally {
+    exportingVideo = false;
+    if (btn) btn.disabled = false;
+  }
+}
+wire('exportVideo', 'click', () => { exportVideoFile(); });
+wire('cancelExport', 'click', () => { exportCancelFlag = true; });
 
 // Wiring report (v18): if any control's element was missing
 // (stale/mixed page — see the wire() guard at the top), say so
@@ -1326,6 +1863,16 @@ if (wavExportStale()) {
   const st = $('status');
   if (st) st.textContent = 'モジュールの版が混ざっています（Ctrl+Shift+R で再読み込みしてください）';
 }
+// Same report for the video-export module (v21).
+if (videoExportStale()) {
+  log(`⚠ 動画書き出しモジュールが古い版です（このページは ${APP_VERSION}、モジュールは ${videoExportModule.VIDEO_EXPORT_MODULE_VERSION || '不明'}）。全ファイルをアップロードし直し、Ctrl+Shift+R で再読み込みしてください`);
+}
 
+updateExportSpecs();
+{
+  const mm = $('masterMeter');
+  if (mm) mm.style.width = '100%';
+}
+drawIdleVisuals();
 renderEditor();
 if (!IS_POPUP) loadPresets(); // the pop-out is editor-only: no presets/playback
