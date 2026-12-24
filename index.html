@@ -62,6 +62,13 @@ body.popupEditor #editorSection{display:flex;flex-direction:column;flex:1 1 auto
 body.popupEditor #editorDock{display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
 body.popupEditor #editor{flex:1 1 auto;height:auto;min-height:0}
 body.popupEditor #popoutEditor{display:none}
+/* ---- pop-out remote control bar (2026-12-24, v15) ----
+   Visible ONLY in the pop-out editor: 読み込む / 再生 / 停止
+   there are remote commands executed by the main page (the
+   samples and the audio engine live there); the outcome comes
+   back into #remoteStatus. See src/editor-remote.js. */
+#remoteBar{display:none}
+body.popupEditor #remoteBar{display:flex}
 #findPanel{background:#0d0f16;border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:0 0 8px;font-family:"MS Gothic","ＭＳ ゴシック",ui-monospace,Menlo,Consolas,monospace}
 .findRow{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:3px 0}
 #findPanel button{font-size:13px;padding:5px 12px;margin:0}
@@ -145,6 +152,12 @@ input[type=range]{accent-color:var(--accent)}
 </div>
 </div>
 </div>
+<div id="remoteBar" class="row" style="margin-top:8px">
+<button id="remoteLoad">読み込む</button>
+<button id="remotePlay">▶ 再生</button>
+<button id="remoteStop">■ 停止</button>
+<span id="remoteStatus" class="note">メイン画面へ接続中…</span>
+</div>
 <div class="row" style="margin-top:8px">
 <button id="loadText">読み込む</button>
 <button id="loadDemo">デモを読み込む</button>
@@ -205,5 +218,5 @@ FM音源コア「ymfm」は Aaron Giles 氏作です（BSD 3-Clause License、<a
 
 <p class="note">このページは静的ホスティング（GitHub Pages 等）で動作します。AudioWorklet のため http(s) での配信が必要です（file:// では動きません）。ローカルで試す場合は、このフォルダで <code>python3 -m http.server 8765</code> を起動し、Chromeで <code>http://127.0.0.1:8765/</code> を開いてください。</p>
 </main>
-<script type="module" src="app.js?v=v14"></script>
+<script type="module" src="app.js?v=v15"></script>
 </body></html>

@@ -1,4 +1,5 @@
-// Single source of truth for the player version (2026-12-23, v14).
+// Single source of truth for the player version (2026-12-23, v14;
+// bumped per release — v15 on 2026-12-24).
 //
 // The version string is shown on the page next to the title (the
 // #appVersion span in index.html, filled in by app.js from this
@@ -10,4 +11,4 @@
 // tools/build-public-flat.mjs) MUST use this same string; the
 // build is invoked with it and tools/verify-public-flat.mjs checks
 // that the shipped version.js and the ?v= query agree.
-export const APP_VERSION = 'v14';
+export const APP_VERSION = 'v15';

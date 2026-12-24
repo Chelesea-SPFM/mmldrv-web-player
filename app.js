@@ -14,16 +14,17 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v14';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v14';
-import { highlightText } from './editor-highlight.js?v=v14';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v14';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v14';
-import { APP_VERSION } from './version.js?v=v14';
-import { mixGainsFor } from './mix-gains.js?v=v14';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v14';
-import { encodeSjis } from './sjis-encode.js?v=v14';
-import { createStoreZip } from './zip-store.js?v=v14';
+import { tickToSec } from './compiler.js?v=v15';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v15';
+import { highlightText } from './editor-highlight.js?v=v15';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v15';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v15';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v15';
+import { APP_VERSION } from './version.js?v=v15';
+import { mixGainsFor } from './mix-gains.js?v=v15';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v15';
+import { encodeSjis } from './sjis-encode.js?v=v15';
+import { createStoreZip } from './zip-store.js?v=v15';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -203,6 +204,7 @@ let edErrorLine = null;       // 1-based line of a thrown compile error
 let edIssueLines = new Set(); // 1-based lines from diagnostics.lineIssues
 let edRenderQueued = false;
 let editorSync = null; // BroadcastChannel sync (set up further down)
+let editorRemote = null; // BroadcastChannel remote control (v15, ditto)
 const escHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 function applyEditorMarks() {
@@ -310,17 +312,25 @@ document.querySelectorAll('.fsBtn').forEach(b => b.addEventListener('click', () 
   editorEl.style.setProperty('--edfs', edFontPx + 'px');
   document.querySelectorAll('.fsBtn').forEach(x => x.classList.toggle('on', x === b));
 }));
+// Compile the editor's current text on THIS page. Returns a
+// structured result (also used as the reply payload when the
+// pop-out editor remote-controls this page — see the remote
+// block below): { ok:true, name, title, totalTicks, totalSec,
+// missing } or { ok:false, error, errorLine? }.
 function loadFromEditor() {
   const text = ta.value;
-  if (!text.trim()) { $('status').textContent = 'MMLが空です'; return false; }
-  loadMMLText(text, editorFileName || '貼り付けMML', 'paste');
-  return !!current;
+  if (!text.trim()) {
+    $('status').textContent = 'MMLが空です';
+    return { ok: false, error: 'MMLが空です' };
+  }
+  return loadMMLText(text, editorFileName || '貼り付けMML', 'paste');
 }
 function loadAndPlay() {
-  // The pop-out editor is edit-only: Ctrl+Enter loads (compiles)
-  // there but never starts playback in the pop-out window.
-  if (IS_POPUP) { loadFromEditor(); return; }
-  if (loadFromEditor()) $('play').click();
+  // Pop-out (v15): Ctrl+Enter asks the MAIN page to load + play
+  // (the pop-out itself cannot play — samples and the audio
+  // engine live on the main page). Main page: load, then play.
+  if (IS_POPUP) { remoteCommand('play'); return; }
+  if (loadFromEditor().ok) $('play').click();
 }
 
 // ---------- editor find / replace (2026-12-23) ----------
@@ -527,7 +537,7 @@ try {
       // become authoritative after a grace period so edits can
       // still be broadcast to any later peer.
       setTimeout(() => { if (editorSync) editorSync.markSynced(); }, 1500);
-      log('ℹ エディタ専用モードで開きました（メイン画面と編集内容を同期します。再生はメイン画面でどうぞ）');
+      log('ℹ エディタ専用モードで開きました（メイン画面と編集内容を同期します。「読み込む」「再生」「停止」はメイン画面へ指令を送ります）');
     }
   } else if (IS_POPUP) {
     log('⚠ このブラウザでは別窓との同期（BroadcastChannel）が使えないため、編集は同期されません');
@@ -555,6 +565,154 @@ $('popoutEditor').addEventListener('click', () => {
     $('status').textContent = '別窓を開けませんでした';
   }
 });
+
+// ---------- pop-out remote control (2026-12-24; v15) ----------
+// The pop-out editor is a remote control for the main page
+// (src/editor-remote.js). Its 読み込む / 再生 / 停止 buttons send
+// commands over a BroadcastChannel; the main page executes them
+// (compile with its sample store, play/stop its audio engine)
+// and replies with a structured result, which the pop-out shows
+// as a status line in its remote bar. Every outcome is visible:
+// a compile reports its total ticks / missing samples, a compile
+// error reports its line, and no answer at all reports
+// 「メイン画面が開いていません」 — the v14 silent local compile
+// (「読み込むが効いてない」) cannot recur.
+//
+// The command payload carries the pop-out's current text, so
+// the main page compiles exactly what the pop-out shows even if
+// a text-sync message is still in flight.
+function setRemoteStatus(text) {
+  const el = $('remoteStatus');
+  if (el) el.textContent = text;
+}
+let remotePlaying = false;
+function renderRemoteButtons() {
+  const p = $('remotePlay'), s = $('remoteStop');
+  if (!p || !s) return;
+  p.disabled = remotePlaying;
+  s.disabled = !remotePlaying;
+}
+function onRemotePlayState(state) {
+  remotePlaying = !!state.playing;
+  renderRemoteButtons();
+  if (state.playing) setRemoteStatus('▶ メイン画面で再生中です');
+  else if (state.ended) setRemoteStatus('メイン画面で再生が終了しました');
+  else if (state.audioState && state.audioState !== 'running')
+    setRemoteStatus('⚠ メイン画面の自動再生制限で音が出ていません（メイン画面を一度クリックしてから、もう一度再生してください）');
+}
+async function remoteCommand(cmd) {
+  if (!editorRemote) {
+    setRemoteStatus('⚠ このブラウザでは別窓リモコン（BroadcastChannel）が使えません');
+    return;
+  }
+  const label = { load: '読み込み', play: '再生', stop: '停止' }[cmd] || cmd;
+  setRemoteStatus(`メイン画面で${label}を実行中…`);
+  const r = await editorRemote.sendCommand(cmd, {
+    text: ta.value, fileName: editorFileName, encoding: editorEncoding,
+  });
+  if (r.timeout) {
+    setRemoteStatus('⚠ メイン画面が開いていません（応答がありませんでした）');
+    return;
+  }
+  if (cmd === 'load' || (cmd === 'play' && !r.ok)) {
+    if (r.ok) {
+      setRemoteStatus(
+        `✔ メイン画面で読み込み完了: ${r.name || ''}${r.title ? ' — ' + r.title : ''}（総Tick ${r.totalTicks} / 約 ${fmtSec(r.totalSec || 0)}）`
+        + (r.missing && r.missing.length ? ` ／ ⚠ サンプル未読込 ${r.missing.length} 件: ${r.missing.join(', ')}` : ''));
+    } else {
+      setRemoteStatus(`⚠ コンパイルエラー${r.errorLine ? `（${r.errorLine}行目）` : ''}: ${r.error || '不明なエラー'}`);
+      if (r.errorLine) markErrorLine(r.errorLine);
+    }
+    return;
+  }
+  if (cmd === 'play') {
+    if (r.playing) {
+      remotePlaying = true;
+      renderRemoteButtons();
+      setRemoteStatus('▶ メイン画面で再生中です');
+    } else if (r.audioState && r.audioState !== 'running') {
+      setRemoteStatus('⚠ メイン画面の自動再生制限で音が出ていません（メイン画面を一度クリックしてから、もう一度再生してください）');
+    } else {
+      setRemoteStatus('⚠ メイン画面で再生を開始できませんでした');
+    }
+    return;
+  }
+  if (cmd === 'stop') {
+    remotePlaying = false;
+    renderRemoteButtons();
+    setRemoteStatus(r.ok ? '■ メイン画面で停止しました' : `⚠ 停止できませんでした: ${r.error || '不明なエラー'}`);
+  }
+}
+// Main-page side: execute a command from a pop-out.
+async function executeRemoteCommand(cmd, payload) {
+  if ((cmd === 'load' || cmd === 'play') && payload && typeof payload.text === 'string'
+      && payload.text !== ta.value) {
+    applyRemoteEditorState({
+      text: payload.text,
+      fileName: payload.fileName ?? null,
+      encoding: payload.encoding ?? null,
+    });
+    // Keep the sync layer's shared-text view consistent with
+    // what was just applied, so it is not echoed back and forth.
+    if (editorSync) editorSync.notifyEdit(ta.value, { fileName: editorFileName, encoding: editorEncoding });
+  }
+  if (cmd === 'load') {
+    const r = loadFromEditor();
+    log(r.ok ? '🖥 別窓からの指令で読み込みました' : '🖥 別窓からの指令で読み込みましたが、エラーでした');
+    return r;
+  }
+  if (cmd === 'play') {
+    if (!current || loadedText !== ta.value) {
+      const r = loadFromEditor();
+      if (!r.ok) {
+        log('🖥 別窓からの再生指令: コンパイルエラーのため再生できませんでした');
+        return r;
+      }
+    }
+    log('🖥 別窓からの指令で再生します');
+    return startPlayback();
+  }
+  if (cmd === 'stop') {
+    log('🖥 別窓からの指令で停止します');
+    stopPlayback();
+    return { ok: true, playing: false };
+  }
+  return { ok: false, error: `未知の指令です: ${cmd}` };
+}
+try {
+  if (typeof BroadcastChannel !== 'undefined') {
+    const rbc = new BroadcastChannel(editorRemoteChannelName(APP_VERSION));
+    if (IS_POPUP) {
+      editorRemote = createEditorRemote({
+        channel: rbc,
+        clientId: `remote-popup:${Math.random().toString(36).slice(2)}`,
+        onPlayState: onRemotePlayState,
+      });
+      setRemoteStatus('メイン画面へ接続中…');
+      editorRemote.ping().then((alive) => {
+        setRemoteStatus(alive
+          ? 'メイン画面と接続しています（「読み込む」「再生」「停止」はメイン画面で実行されます）'
+          : '⚠ メイン画面が開いていません（読み込み・再生にはメイン画面が必要です）');
+      });
+      $('remoteLoad').addEventListener('click', () => remoteCommand('load'));
+      $('remotePlay').addEventListener('click', () => remoteCommand('play'));
+      $('remoteStop').addEventListener('click', () => remoteCommand('stop'));
+      renderRemoteButtons();
+    } else {
+      editorRemote = createEditorRemote({
+        channel: rbc,
+        clientId: `remote-main:${Math.random().toString(36).slice(2)}`,
+        onCommand: executeRemoteCommand,
+      });
+    }
+  } else if (IS_POPUP) {
+    setRemoteStatus('⚠ このブラウザでは別窓リモコン（BroadcastChannel）が使えません');
+  }
+} catch (e) {
+  editorRemote = null;
+  if (IS_POPUP) setRemoteStatus('⚠ 別窓リモコンを開始できませんでした: ' + e.message);
+  log('⚠ 別窓リモコンを開始できませんでした: ' + e.message);
+}
 
 // ---------- diagnostics / info rendering ----------
 // Store keys of the samples the CURRENT song actually uses
@@ -635,18 +793,23 @@ function refreshSamples() {
 }
 
 // ---------- song loading ----------
+// The editor text that produced `current` (null when nothing is
+// loaded). The pop-out remote's 'play' compares it with the
+// pop-out's text to decide whether a (re)compile is needed first.
+let loadedText = null;
 function loadMMLText(text, name, source) {
   let compiled;
   try {
     compiled = compileSong(text);
   } catch (e) {
     current = null;
+    loadedText = null;
     renderInfo();
     $('diag').innerHTML = `<div class="err">⚠ コンパイルエラー${e.line ? `（${e.line}行目）` : ''}: ${e.message}</div>`;
     $('status').textContent = '読み込みに失敗しました';
     log(`⚠ ${name}: コンパイルエラー${e.line ? `（${e.line}行目）` : ''}: ${e.message}`);
     if (e.line && source !== 'preset') markErrorLine(e.line);
-    return;
+    return { ok: false, error: e.message, errorLine: e.line || null };
   }
   restoreUserGains(text);
   current = {
@@ -654,6 +817,7 @@ function loadMMLText(text, name, source) {
     song: compiled.song, built: compiled.built,
     sampleData: {}, missing: [], status: [],
   };
+  loadedText = text;
   refreshSamples();
   // Editor line marks reflect the editor's own text; preset loads do
   // not touch the textarea, so they clear any stale marks instead.
@@ -669,6 +833,13 @@ function loadMMLText(text, name, source) {
   log(`モジュール: ${built.modules.map(m => `M${m.module}=${m.chip}(${m.channels.length}ch/${m.notes}音)`).join('  ')}`);
   if (current.missing.length) log(`⚠ SPWサンプル未読込: ${current.missing.join(', ')}`);
   $('status').textContent = '準備完了 — 再生できます';
+  return {
+    ok: true, name,
+    title: song.title || null,
+    totalTicks: built.totalTicks,
+    totalSec: tickToSec(song, built.totalTicks),
+    missing: [...current.missing],
+  };
 }
 
 async function addSampleFiles(fileList) {
@@ -765,7 +936,18 @@ async function loadFiles(files) {
   if (mml) await loadMmlFile(mml);
   if (samples.length) await addSampleFiles(samples);
 }
-$('loadText').addEventListener('click', loadFromEditor);
+// 「読み込む」: on the main page this compiles locally. In the
+// pop-out it is a REMOTE command (v15): the main page compiles
+// its (synced) copy with its own sample store, and the outcome
+// comes back as a status line in the pop-out. The v14 behaviour
+// — a local compile inside the pop-out whose status / song info
+// / diagnostics all live in sections hidden by the pop-out CSS,
+// and whose result never left the pop-out — is why the button
+// appeared dead (「効いてない」).
+$('loadText').addEventListener('click', () => {
+  if (IS_POPUP) { remoteCommand('load'); return; }
+  loadFromEditor();
+});
 $('loadDemo').addEventListener('click', async () => {
   try {
     const text = await (await fetch('demo.mml')).text();
@@ -847,7 +1029,7 @@ $('downloadBundle').addEventListener('click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v14');
+  await ctx.audioWorklet.addModule('worklet.js?v=v15');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -863,24 +1045,34 @@ async function ensureNode() {
       $('pos').textContent = `${fmtSec(d.sec)} / ${fmtSec(total)}（tick ${tick} / ${current.built.totalTicks}）`;
       $('progFill').style.width = total > 0 ? Math.min(100, d.sec / total * 100) + '%' : '0%';
     }
-    if (d.type === 'ended') { $('status').textContent = '終了'; }
+    if (d.type === 'ended') {
+      $('status').textContent = '終了';
+      if (editorRemote) editorRemote.broadcastPlayState({ playing: false, ended: true });
+    }
     if (d.type === 'looped') log('↩ ループしました');
     if (d.type === 'missing') log('⚠ サンプル未デコード: ' + d.file);
     if (d.type === 'note') log('ℹ ' + d.msg);
   };
 }
 
-$('play').addEventListener('click', async () => {
-  if (!current) return;
+// Playback entry points, shared by the on-page buttons and the
+// pop-out remote (v15). startPlayback resolves with a small
+// outcome object so a remote caller can be told the truth —
+// including the autoplay-policy case: a remote 'play' arrives
+// WITHOUT a user gesture on this page, so the AudioContext can
+// stay 'suspended' (no sound) until the user clicks once on the
+// main page. That state is reported, never hidden.
+async function startPlayback() {
+  if (!current) return { ok: false, error: '曲が読み込まれていません' };
   if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v14')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v15')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v14')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v15')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -900,11 +1092,20 @@ $('play').addEventListener('click', async () => {
   });
   node.port.postMessage({ type: 'play' });
   $('status').textContent = '再生中…';
-});
-$('stop').addEventListener('click', () => {
+  const audioState = ctx.state;
+  if (audioState !== 'running')
+    log('⚠ ブラウザの自動再生制限で音が出ていません（この画面を一度クリックすると再生されます）');
+  if (editorRemote)
+    editorRemote.broadcastPlayState({ playing: audioState === 'running', audioState });
+  return { ok: true, playing: audioState === 'running', audioState };
+}
+function stopPlayback() {
   if (node) node.port.postMessage({ type: 'stop' });
   $('status').textContent = '停止';
-});
+  if (editorRemote) editorRemote.broadcastPlayState({ playing: false });
+}
+$('play').addEventListener('click', () => { startPlayback(); });
+$('stop').addEventListener('click', () => { stopPlayback(); });
 $('vol').addEventListener('input', () => { if (gainNode) gainNode.gain.value = $('vol').value / 100; });
 
 renderEditor();

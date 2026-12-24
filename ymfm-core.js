@@ -29,9 +29,9 @@
 // ymfm: Copyright (c) 2021 Aaron Giles, BSD 3-Clause (see
 // third_party/ymfm/LICENSE). Built from the official source by this
 // project with Emscripten (src/wasm/ymfm_wrapper.cpp).
-import { SSGCore } from './fm-core.js?v=v14';
-import { midiToKCKF } from './ym2151.js?v=v14';
-import { freqToFnum } from './ym2608.js?v=v14';
+import { SSGCore } from './fm-core.js?v=v15';
+import { midiToKCKF } from './ym2151.js?v=v15';
+import { freqToFnum } from './ym2608.js?v=v15';
 // The Emscripten glue is pulled in by STATIC import: AudioWorklet-
 // GlobalScope forbids import() (dynamic import), which the previous
 // loadYmfm() relied on -- in a real browser the ymfm core failed to
@@ -39,7 +39,7 @@ import { freqToFnum } from './ym2608.js?v=v14';
 // approximation core (2026-12-22, found by live-site testing; the
 // Node verification harness cannot detect this because import()
 // and fetch() exist there).
-import ymfmFactory from './ymfm.js?v=v14';
+import ymfmFactory from './ymfm.js?v=v15';
 
 // PITCH LFO (vib sidecar) support, round-2 diagnosis:
 // The MML L1 command (pitch LFO) is a driver-level effect: the JS core
