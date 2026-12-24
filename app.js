@@ -14,19 +14,19 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v18';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v18';
-import { highlightText, markSelection } from './editor-highlight.js?v=v18';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v18';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v18';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v18';
-import { APP_VERSION } from './version.js?v=v18';
-import { mixGainsFor } from './mix-gains.js?v=v18';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v18';
-import { encodeSjis } from './sjis-encode.js?v=v18';
-import { createStoreZip } from './zip-store.js?v=v18';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v18';
-import { renderSongToWav, fadeSecondsFor } from './wav-export.js?v=v18';
+import { tickToSec } from './compiler.js?v=v19';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v19';
+import { highlightText, markSelection } from './editor-highlight.js?v=v19';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v19';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v19';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v19';
+import { APP_VERSION } from './version.js?v=v19';
+import { mixGainsFor } from './mix-gains.js?v=v19';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v19';
+import { encodeSjis } from './sjis-encode.js?v=v19';
+import { createStoreZip } from './zip-store.js?v=v19';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v19';
+import * as wavExportModule from './wav-export.js?v=v19';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -947,9 +947,9 @@ async function loadPresets() {
   try { manifest = await (await fetch('presets/manifest.json')).json(); }
   catch { return; } // no preset bundle bundled (public build): the
   // preset section stays hidden (it starts as display:none).
+  $('presetSection').style.display = '';
   const box = $('presets');
   box.innerHTML = '';
-  $('presetSection').style.display = '';
   for (const p of manifest) {
     const b = document.createElement('button');
     b.className = 'preset';
@@ -1092,7 +1092,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v18');
+  await ctx.audioWorklet.addModule('worklet.js?v=v19');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1131,11 +1131,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v18')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v19')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v18')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v19')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -1198,9 +1198,27 @@ function exportFileBase() {
   return base || 'song';
 }
 let exportingWav = false;
+// Generation guard (v19): the export module actually loaded must
+// belong to this same edition. A namespace import is used on
+// purpose — a stale wav-export.js (older content left on the
+// server by a partial upload, or one held by a never-reloaded
+// tab) simply lacks WAV_EXPORT_MODULE_VERSION, where a named
+// import of it would fail the whole module graph at link time.
+// In the v18 incident a stale export module silently rendered a
+// one-pass file under a "2 loops" success log; from v19 the mix
+// aborts the export with a loud message instead.
+function wavExportStale() {
+  return wavExportModule.WAV_EXPORT_MODULE_VERSION !== APP_VERSION
+    || typeof wavExportModule.renderSongToWav !== 'function';
+}
 async function exportWavFile() {
   if (exportingWav) return;
   if (!current) { log('⚠ 書き出す曲が読み込まれていません'); return; }
+  if (wavExportStale()) {
+    log(`⚠ WAV書き出しを中止しました: 書き出しモジュールが古い版です（このページは ${APP_VERSION}、モジュールは ${wavExportModule.WAV_EXPORT_MODULE_VERSION || '不明'}）。このまま書き出すと正しい長さにならないため止めました。全ファイルをアップロードし直し、Ctrl+Shift+R で再読み込みしてください`);
+    $('status').textContent = 'WAV書き出しを中止しました（モジュールの版が混ざっています）';
+    return;
+  }
   exportingWav = true;
   const btn = $('exportWav');
   if (btn) btn.disabled = true;
@@ -1210,11 +1228,11 @@ async function exportWavFile() {
     // the worklet scope, and the offline renderer needs the bytes
     // in the init message just the same.
     if (!ensureNode.wasmBinary) {
-      try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v18')).arrayBuffer(); }
+      try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v19')).arrayBuffer(); }
       catch { ensureNode.wasmBinary = null; }
     }
     if (!ensureNode.fmgenWasmBinary) {
-      try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v18')).arrayBuffer(); }
+      try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v19')).arrayBuffer(); }
       catch { ensureNode.fmgenWasmBinary = null; }
     }
     const loopChans = current.song.channels.filter(
@@ -1232,14 +1250,14 @@ async function exportWavFile() {
       const songSec = tickToSec(current.song, current.built.totalTicks);
       const spanSec = songSec - tickToSec(current.song, loopStartTick);
       const totalSec = songSec + spanSec;
-      const fadeSec = fadeSecondsFor(totalSec);
-      loopOpt = { loops: true, maxSeconds: totalSec, fadeSeconds: fadeSec };
+      const fadeSec = wavExportModule.fadeSecondsFor(totalSec);
+      loopOpt = { loops: true, maxSeconds: totalSec, fadeSeconds: fadeSec, expectedSec: totalSec };
       log(`💾 WAV書き出しを開始: ${current.name}（2ループ分＋末尾フェードアウト ${fadeSec.toFixed(1)} 秒、モジュール別ボリュームを反映／音量スライダーは含みません）`);
     } else {
       log(`💾 WAV書き出しを開始: ${current.name}（1パス分＋余韻、モジュール別ボリュームを反映／音量スライダーは含みません）`);
     }
     $('status').textContent = 'WAV書き出し中…';
-    const result = await renderSongToWav({
+    const result = await wavExportModule.renderSongToWav({
       init: {
         type: 'init',
         modules: current.built.modules,
@@ -1264,10 +1282,19 @@ async function exportWavFile() {
     });
     const name = exportFileBase() + '.wav';
     downloadBlob(new Blob([result.bytes], { type: 'audio/wav' }), name);
-    log(hasLoop
-      ? `⬇ WAVを書き出しました: ${name}（${result.seconds.toFixed(1)} 秒＝2ループ分（1パス ${result.songSeconds.toFixed(1)} 秒）・末尾 ${result.fadeSeconds.toFixed(1)} 秒フェードアウト / 44.1kHz ステレオ 16bit / ${(result.bytes.length / 1024).toFixed(0)} KB / ピーク ${result.peak.toFixed(3)}）`
-      : `⬇ WAVを書き出しました: ${name}（${result.seconds.toFixed(1)} 秒＝曲 ${result.songSeconds.toFixed(1)} 秒＋余韻 / 44.1kHz ステレオ 16bit / ${(result.bytes.length / 1024).toFixed(0)} KB / ピーク ${result.peak.toFixed(3)}）`);
-    $('status').textContent = 'WAV書き出し完了';
+    // Result sanity (v19): a loop export must actually BE the
+    // budgeted 2-loop length. If the numbers disagree, say so
+    // loudly instead of printing a success line over a short
+    // file — that mismatch is how a stale module would show up.
+    if (hasLoop && (result.twoLoops !== true || Math.abs(result.seconds - loopOpt.expectedSec) > 0.25)) {
+      log(`⚠ WAVを書き出しましたが、長さが2ループ分の想定（${loopOpt.expectedSec.toFixed(1)} 秒）と違う ${result.seconds.toFixed(1)} 秒でした: ${name} — 古いモジュールが混ざっている可能性があります。全ファイルをアップロードし直し、Ctrl+Shift+R で再読み込みしてから書き出し直してください`);
+      $('status').textContent = 'WAV書き出し完了（長さに警告あり）';
+    } else {
+      log(hasLoop
+        ? `⬇ WAVを書き出しました: ${name}（${result.seconds.toFixed(1)} 秒＝2ループ分（1パス ${result.songSeconds.toFixed(1)} 秒）・末尾 ${result.fadeSeconds.toFixed(1)} 秒フェードアウト / 44.1kHz ステレオ 16bit / ${(result.bytes.length / 1024).toFixed(0)} KB / ピーク ${result.peak.toFixed(3)}）`
+        : `⬇ WAVを書き出しました: ${name}（${result.seconds.toFixed(1)} 秒＝曲 ${result.songSeconds.toFixed(1)} 秒＋余韻 / 44.1kHz ステレオ 16bit / ${(result.bytes.length / 1024).toFixed(0)} KB / ピーク ${result.peak.toFixed(3)}）`);
+      $('status').textContent = 'WAV書き出し完了';
+    }
   } catch (e) {
     log('⚠ WAV書き出し失敗: ' + (e && e.message || e));
     $('status').textContent = 'WAV書き出しに失敗しました';
@@ -1288,6 +1315,16 @@ if (missingWiring.length) {
   log(`⚠ ページの要素が見つかりませんでした: ${missing} — 古いキャッシュのページと新しいスクリプトが混ざっている可能性があります。Ctrl+Shift+R で再読み込みしてください`);
   const st = $('status');
   if (st) st.textContent = 'ページの読み込みが不完全です（Ctrl+Shift+R で再読み込みしてください）';
+}
+
+// Generation report (v19): if the WAV-export module that was
+// actually loaded belongs to another edition (stale content from
+// a partial upload or an un-reloaded tab), say so at startup —
+// not only when an export quietly comes out the wrong length.
+if (wavExportStale()) {
+  log(`⚠ WAV書き出しモジュールが古い版です（このページは ${APP_VERSION}、モジュールは ${wavExportModule.WAV_EXPORT_MODULE_VERSION || '不明'}）。全ファイルをアップロードし直し、Ctrl+Shift+R で再読み込みしてください`);
+  const st = $('status');
+  if (st) st.textContent = 'モジュールの版が混ざっています（Ctrl+Shift+R で再読み込みしてください）';
 }
 
 renderEditor();

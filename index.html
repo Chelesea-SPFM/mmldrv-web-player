@@ -227,5 +227,53 @@ FM音源コア「ymfm」は Aaron Giles 氏作です（BSD 3-Clause License、<a
 
 <p class="note">このページは静的ホスティング（GitHub Pages 等）で動作します。AudioWorklet のため http(s) での配信が必要です（file:// では動きません）。ローカルで試す場合は、このフォルダで <code>python3 -m http.server 8765</code> を起動し、Chromeで <code>http://127.0.0.1:8765/</code> を開いてください。</p>
 </main>
-<script type="module" src="app.js?v=v18"></script>
+<script>
+// Generation consistency check (v19, 2026-12-25): the public
+// flat edition versions every module URL (?v=vNN), but a partial
+// upload can still leave an older file's CONTENT on the server
+// under the new URL, and a never-reloaded tab keeps running old
+// code — in v18 that silently turned the 2-loop WAV export into
+// a one-pass file under a "2 loops" success log. This checker is
+// independent of app.js: it derives the expected generation from
+// this page's own module script tag, re-fetches the critical
+// files bypassing the HTTP cache, and shows a banner naming any
+// file whose content belongs to another generation. On an
+// unversioned (dev) page it does nothing.
+window.addEventListener('load', () => {
+  setTimeout(() => {
+    try {
+      const tag = document.querySelector('script[type="module"][src]');
+      if (!tag) return;
+      const entry = tag.getAttribute('src') || '';
+      const m = /[?&]v=(v[0-9A-Za-z._-]+)/.exec(entry);
+      if (!m) return;
+      const expected = m[1];
+      const dir = entry.slice(0, entry.lastIndexOf('/') + 1);
+      const q = '?v=' + expected;
+      const get = (url) => fetch(url, { cache: 'no-store' })
+        .then(r => (r.ok ? r.text() : '')).catch(() => '');
+      (async () => {
+        const stale = [];
+        const appText = await get(entry);
+        if (!appText.includes(q)) stale.push('app.js');
+        const wavText = await get(dir + 'wav-export.js' + q);
+        if (!wavText.includes('WAV_EXPORT_MODULE_VERSION')
+          || !wavText.includes('worklet.js' + q)) stale.push('wav-export.js');
+        const verText = await get(dir + 'version.js' + q);
+        if (!verText.includes("APP_VERSION = '" + expected + "'")) stale.push('version.js');
+        if (!stale.length) return;
+        const div = document.createElement('div');
+        div.id = 'generationWarning';
+        div.style.cssText = 'background:#7a1f1f;color:#fff;padding:10px 14px;font-weight:bold;line-height:1.5;';
+        div.textContent = '⚠ ページのファイルの版が混ざっています（古いファイル: '
+          + stale.join(', ')
+          + '）。全ファイルをアップロードし直して、Ctrl+Shift+R で再読み込みしてください。';
+        document.body.prepend(div);
+        console.warn('[mmldrv] stale module content:', stale.join(', '));
+      })();
+    } catch (e) { /* the checker must never break the page */ }
+  }, 300);
+});
+</script>
+<script type="module" src="app.js?v=v19"></script>
 </body></html>

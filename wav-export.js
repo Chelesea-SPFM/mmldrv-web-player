@@ -38,6 +38,20 @@
 // file sounds like the mix the user is hearing. The master volume
 // slider is a monitoring control and is NOT baked in.
 
+import { APP_VERSION } from './version.js?v=v19';
+
+// Generation marker (v19, 2026-12-25): app.js compares this
+// against its own APP_VERSION at startup and again before every
+// export. A stale copy of this module — an older file's content
+// left on the server by a partial upload, or one still held by a
+// never-reloaded tab — lacks the marker or carries an older
+// version. In the v18 incident exactly that mix silently turned
+// the 2-loop export into a one-pass file under a "2 loops"
+// success log (the render code itself was correct in every
+// verifiable copy); the marker makes the mix loud and blocking
+// instead of plausible-looking.
+export const WAV_EXPORT_MODULE_VERSION = APP_VERSION;
+
 export const EXPORT_SAMPLE_RATE = 44100;
 // Render pad after the last channel end, before trimming: covers
 // FM release, the SPW key-off tail fades (<= 0.3 s) and the SPW EF
@@ -83,7 +97,7 @@ export function loadEngineClass(sampleRate = EXPORT_SAMPLE_RATE) {
       const prevRegister = globalThis.registerProcessor;
       globalThis.registerProcessor = (name, cls) => { captured = cls; };
       try {
-        await import('./worklet.js?v=v18');
+        await import('./worklet.js?v=v19');
       } finally {
         if (prevRegister !== undefined) globalThis.registerProcessor = prevRegister;
         else delete globalThis.registerProcessor;
