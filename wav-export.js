@@ -24,10 +24,15 @@
 // player path (same init, same engine; only the channel streams
 // are the one-pass form, workletChannels { loops: false }).
 //
-// One pass only: songs whose channels loop at their own ¥ points
-// (the genuine per-channel loop model) would never end, so the
-// export renders every channel to its own end-of-data once, plus a
-// release tail (render pad, trimmed back to digital silence).
+// Length policy: songs whose channels loop at their own ¥ points
+// (the genuine per-channel loop model) would never end. v17
+// exported one pass of every channel plus a release tail. v18
+// (user proposal, 2026-12-24): a LOOP song exports as TWO loops
+// — the engine renders its realtime loop form for a span of
+// [first pass + one loop body] seconds (computed by app.js from
+// the tempo map) — with a fade-out to zero over the last seconds
+// of the file. Non-loop songs keep the v17 behaviour (one pass +
+// release tail, trimmed back to digital silence).
 // Module balance: whatever the init message carries — app.js
 // passes the CURRENT user slider gains (userGainsForInit), so the
 // file sounds like the mix the user is hearing. The master volume
@@ -42,6 +47,15 @@ export const EXPORT_TAIL_SEC = 3;
 // level (about -80 dBFS, a few int16 LSBs), plus a small margin.
 const TRIM_THRESHOLD = 1e-4;
 const TRIM_MARGIN_SEC = 0.1;
+// Fade-out cap for loop songs (v18): at most this many seconds,
+// and at most a quarter of the whole export, so a short loop song
+// is not mostly fade. app.js applies the same rule when it picks
+// the value it passes in; the constant lives here so the policy
+// has one home.
+export const EXPORT_FADE_MAX_SEC = 5;
+export function fadeSecondsFor(totalSeconds) {
+  return Math.min(EXPORT_FADE_MAX_SEC, totalSeconds / 4);
+}
 
 let engineClassPromise = null;
 
@@ -69,7 +83,7 @@ export function loadEngineClass(sampleRate = EXPORT_SAMPLE_RATE) {
       const prevRegister = globalThis.registerProcessor;
       globalThis.registerProcessor = (name, cls) => { captured = cls; };
       try {
-        await import('./worklet.js?v=v17');
+        await import('./worklet.js?v=v18');
       } finally {
         if (prevRegister !== undefined) globalThis.registerProcessor = prevRegister;
         else delete globalThis.registerProcessor;
@@ -81,14 +95,21 @@ export function loadEngineClass(sampleRate = EXPORT_SAMPLE_RATE) {
   return engineClassPromise;
 }
 
-// Render one pass of a song to float PCM. `init` is the exact
-// worklet init message (channels already in one-pass form).
+// Render a song to float PCM. `init` is the exact worklet init
+// message. Without maxSeconds the channels are expected in
+// one-pass form and the render runs to the song end plus the
+// release tail pad. With maxSeconds (loop songs, v18) the
+// channels carry their realtime loop points and the render runs
+// for exactly that many seconds — the engine never ends on its
+// own, so the budget is the only stop.
 // Resolves { left, right, songFrames, targetFrames } with
 // songFrames = the engine's own totalFrames (tempo-map length of
-// totalTicks) and targetFrames = songFrames + tail pad.
+// totalTicks, i.e. ONE pass) and targetFrames = the number of
+// frames actually rendered.
 export async function renderSongToPcm({
   ProcessorClass, init,
   sampleRate = EXPORT_SAMPLE_RATE, tailSec = EXPORT_TAIL_SEC,
+  maxSeconds = null,
   onProgress = null, yieldControl = null,
 }) {
   const yieldNow = yieldControl || (() => new Promise(r => setTimeout(r, 0)));
@@ -97,7 +118,9 @@ export async function renderSongToPcm({
   for (let i = 0; i < 10000 && !proc.ready; i++) await yieldNow();
   if (!proc.ready) throw new Error('WAV書き出し: エンジンの準備ができませんでした');
   const songFrames = proc.totalFrames;
-  const targetFrames = songFrames + Math.round(tailSec * sampleRate);
+  const targetFrames = maxSeconds != null
+    ? Math.round(maxSeconds * sampleRate)
+    : songFrames + Math.round(tailSec * sampleRate);
   const left = new Float32Array(targetFrames);
   const right = new Float32Array(targetFrames);
   proc.port.onmessage({ data: { type: 'play' } });
@@ -138,6 +161,22 @@ export function audibleFrames(left, right, songFrames, sampleRate = EXPORT_SAMPL
   return Math.min(left.length, Math.max(songFrames, last + 1 + Math.round(TRIM_MARGIN_SEC * sampleRate)));
 }
 
+// Apply a fade-out to zero over the last fadeFrames of the
+// buffer, in place. Raised-cosine (Hann-out) curve: gain 1 at the
+// fade start, 0 at the very last frame, with zero slope at both
+// ends so the fade itself introduces no click.
+export function applyFadeOut(left, right, frames, fadeFrames) {
+  const n = Math.max(0, Math.min(Math.round(fadeFrames), frames));
+  if (n <= 0) return 0;
+  const start = frames - n;
+  for (let i = 0; i < n; i++) {
+    const g = 0.5 * (1 + Math.cos(Math.PI * (i + 1) / n));
+    left[start + i] *= g;
+    right[start + i] *= g;
+  }
+  return n;
+}
+
 // Encode float stereo PCM as a 16-bit PCM WAV (44-byte header).
 export function encodeWav16(left, right, frames, sampleRate = EXPORT_SAMPLE_RATE) {
   const dataBytes = frames * 4;
@@ -162,18 +201,32 @@ export function encodeWav16(left, right, frames, sampleRate = EXPORT_SAMPLE_RATE
   return out;
 }
 
-// Full export: load the engine class, render one pass, trim the
-// tail pad to the audible end, encode. Returns
-// { bytes, frames, seconds, songSeconds, peak }.
+// Full export: load the engine class, render, finish, encode.
+// Non-loop songs: one pass, tail pad trimmed to the audible end.
+// Loop songs (maxSeconds + fadeSeconds given): the render is
+// exactly maxSeconds long, the last fadeSeconds fade to zero,
+// and NO audible trim is applied (the fade defines the end).
+// Returns { bytes, frames, seconds, songSeconds, peak,
+// fadeSeconds, twoLoops } — songSeconds is always the ONE-pass
+// length, fadeSeconds the fade actually applied (0 for one-pass
+// exports), twoLoops whether this was a loop export.
 export async function renderSongToWav({
   init, sampleRate = EXPORT_SAMPLE_RATE, tailSec = EXPORT_TAIL_SEC,
+  maxSeconds = null, fadeSeconds = 0,
   onProgress = null, yieldControl = null,
 }) {
   const ProcessorClass = await loadEngineClass(sampleRate);
-  const { left, right, songFrames } = await renderSongToPcm({
-    ProcessorClass, init, sampleRate, tailSec, onProgress, yieldControl,
+  const { left, right, songFrames, targetFrames } = await renderSongToPcm({
+    ProcessorClass, init, sampleRate, tailSec, maxSeconds, onProgress, yieldControl,
   });
-  const frames = audibleFrames(left, right, songFrames, sampleRate);
+  let frames, appliedFadeSec = 0;
+  if (maxSeconds != null) {
+    frames = targetFrames;
+    const faded = applyFadeOut(left, right, frames, Math.round(fadeSeconds * sampleRate));
+    appliedFadeSec = faded / sampleRate;
+  } else {
+    frames = audibleFrames(left, right, songFrames, sampleRate);
+  }
   let peak = 0;
   for (let i = 0; i < frames; i++) {
     const a = Math.abs(left[i]), b = Math.abs(right[i]);
@@ -186,5 +239,7 @@ export async function renderSongToWav({
     seconds: frames / sampleRate,
     songSeconds: songFrames / sampleRate,
     peak,
+    fadeSeconds: appliedFadeSec,
+    twoLoops: maxSeconds != null,
   };
 }

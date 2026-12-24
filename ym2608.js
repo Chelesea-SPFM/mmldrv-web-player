@@ -24,7 +24,7 @@
 // L command (vibrato) is likewise a sidecar op ('ssgVib'), consumed by
 // SSGCore.setVib with the same LFO model as the FM channels.
 
-import { CARRIERS, scaleTL, glideSteps } from './ym2151.js?v=v17';
+import { CARRIERS, scaleTL, glideSteps } from './ym2151.js?v=v18';
 
 export const OPNA_CLOCK = 7987200;
 // SSG section clock on real OPNA hardware: master / 4 = 1.9968 MHz, and

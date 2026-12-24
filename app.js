@@ -14,19 +14,19 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v17';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v17';
-import { highlightText, markSelection } from './editor-highlight.js?v=v17';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v17';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v17';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v17';
-import { APP_VERSION } from './version.js?v=v17';
-import { mixGainsFor } from './mix-gains.js?v=v17';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v17';
-import { encodeSjis } from './sjis-encode.js?v=v17';
-import { createStoreZip } from './zip-store.js?v=v17';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v17';
-import { renderSongToWav } from './wav-export.js?v=v17';
+import { tickToSec } from './compiler.js?v=v18';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v18';
+import { highlightText, markSelection } from './editor-highlight.js?v=v18';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v18';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v18';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v18';
+import { APP_VERSION } from './version.js?v=v18';
+import { mixGainsFor } from './mix-gains.js?v=v18';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v18';
+import { encodeSjis } from './sjis-encode.js?v=v18';
+import { createStoreZip } from './zip-store.js?v=v18';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v18';
+import { renderSongToWav, fadeSecondsFor } from './wav-export.js?v=v18';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -44,6 +44,32 @@ const IS_POPUP = new URLSearchParams(location.search).get('editor') === 'popup';
 if (IS_POPUP) {
   document.body.classList.add('popupEditor');
   document.title = 'MMLエディタ — WEB版MMLDRV';
+}
+// ---------- element wiring guard (v18) ----------
+// Every top-level control registration goes through wire(): when
+// an element is absent, the registration is skipped and collected
+// for a visible report at the end of this module, instead of
+// throwing a TypeError that silently kills EVERY registration
+// below it in this single module pass. The realistic cause of a
+// missing element is a stale index.html served from the browser
+// cache paired with a newer app.js: every module URL carries the
+// ?v= cache-bust query, but index.html itself cannot, so after an
+// upload the page can be one edition older than its script (this
+// project's recurring cache-mix failure shape). v17 field report:
+// "the file picker no longer loads (drag & drop works)" — the
+// v16->v17 diff does not touch the input path at all and the
+// shipped package passes a full picker round trip (see
+// tools/verify-file-input.mjs), so the picker code itself was not
+// the defect; this guard removes the structural fragility that
+// lets one missing element take unrelated controls down with it,
+// and the end-of-module report tells the user to hard-reload
+// instead of leaving the failure silent.
+const missingWiring = [];
+function wire(id, ev, fn) {
+  const el = $(id);
+  if (!el) { missingWiring.push(`#${id}`); return null; }
+  el.addEventListener(ev, fn);
+  return el;
 }
 let ctx = null, node = null, gainNode = null;
 let current = null; // { name, source, song, built, sampleData, missing, status, totalSec }
@@ -164,7 +190,7 @@ function renderModuleGains() {
     box.appendChild(row);
   }
 }
-$('resetGains').addEventListener('click', () => {
+wire('resetGains', 'click', () => {
   for (const k of Object.keys(userGainDb)) delete userGainDb[k];
   saveUserGains(); // forgets this song's saved balance too
   renderModuleGains();
@@ -455,27 +481,32 @@ function closeFindPanel() {
   findPanelEl.style.display = 'none';
   ta.focus();
 }
-$('openFind').addEventListener('click', () => openFindPanel(false));
-$('openReplace').addEventListener('click', () => openFindPanel(true));
-$('findClose').addEventListener('click', closeFindPanel);
-$('findNext').addEventListener('click', () => doFind(1));
-$('findPrev').addEventListener('click', () => doFind(-1));
-findInputEl.addEventListener('input', () => { searchIndex = -1; refreshSearchCount(); });
-for (const el of [findCaseEl, findWordEl, findRegexEl])
-  el.addEventListener('change', () => { searchIndex = -1; refreshSearchCount(); });
-for (const el of [findInputEl, replaceInputEl]) {
-  el.addEventListener('keydown', (e) => {
-    if (e.key === 'F3') { e.preventDefault(); doFind(e.shiftKey ? -1 : 1); }
-    else if (e.key === 'Enter' && el === findInputEl) { e.preventDefault(); doFind(e.shiftKey ? -1 : 1); }
-    else if (e.key === 'Escape') { e.preventDefault(); closeFindPanel(); }
-    else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'h' || e.key === 'H')) { e.preventDefault(); openFindPanel(true); }
-    else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'f' || e.key === 'F')) { e.preventDefault(); openFindPanel(false); }
-  });
+wire('openFind', 'click', () => openFindPanel(false));
+wire('openReplace', 'click', () => openFindPanel(true));
+wire('findClose', 'click', closeFindPanel);
+wire('findNext', 'click', () => doFind(1));
+wire('findPrev', 'click', () => doFind(-1));
+if (findInputEl) {
+  findInputEl.addEventListener('input', () => { searchIndex = -1; refreshSearchCount(); });
+  for (const el of [findCaseEl, findWordEl, findRegexEl])
+    if (el) el.addEventListener('change', () => { searchIndex = -1; refreshSearchCount(); });
+  for (const el of [findInputEl, replaceInputEl]) {
+    if (!el) continue;
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'F3') { e.preventDefault(); doFind(e.shiftKey ? -1 : 1); }
+      else if (e.key === 'Enter' && el === findInputEl) { e.preventDefault(); doFind(e.shiftKey ? -1 : 1); }
+      else if (e.key === 'Escape') { e.preventDefault(); closeFindPanel(); }
+      else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'h' || e.key === 'H')) { e.preventDefault(); openFindPanel(true); }
+      else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'f' || e.key === 'F')) { e.preventDefault(); openFindPanel(false); }
+    });
+  }
+} else {
+  missingWiring.push('#findInput');
 }
 // 置換して次へ: replace the current match when the selection is
 // exactly one, then jump to the following match; otherwise just
 // jump to the next match (genuine dialog behaviour).
-$('replaceOne').addEventListener('click', () => {
+wire('replaceOne', 'click', () => {
   refreshSearchMatches();
   if (searchError) { refreshSearchCount(); return; }
   const cur = searchMatches.findIndex(m => m.start === ta.selectionStart && m.end === ta.selectionEnd);
@@ -494,7 +525,7 @@ $('replaceOne').addEventListener('click', () => {
 // the same 'input' invalidation path as a manual edit, so compile
 // marks clear and a reload (読み込む) is needed, exactly like any
 // other unsaved edit.
-$('replaceAll').addEventListener('click', () => {
+wire('replaceAll', 'click', () => {
   const r = replaceAllText(ta.value, findInputEl.value, replaceInputEl.value, searchOpts());
   if (r.error) { findCountEl.textContent = `⚠ 正規表現エラー: ${r.error}`; return; }
   if (!r.count) { replaceMsgEl.textContent = '置換対象が見つかりません'; return; }
@@ -578,7 +609,7 @@ try {
   editorSync = null;
   log('⚠ 別窓との同期を開始できませんでした: ' + e.message);
 }
-$('popoutEditor').addEventListener('click', () => {
+wire('popoutEditor', 'click', () => {
   if (IS_POPUP) return; // hidden in pop-out mode; never nest
   let w = null;
   try {
@@ -726,9 +757,9 @@ try {
           ? 'メイン画面と接続しています（「読み込む」「再生」「停止」はメイン画面で実行されます）'
           : '⚠ メイン画面が開いていません（読み込み・再生にはメイン画面が必要です）');
       });
-      $('remoteLoad').addEventListener('click', () => remoteCommand('load'));
-      $('remotePlay').addEventListener('click', () => remoteCommand('play'));
-      $('remoteStop').addEventListener('click', () => remoteCommand('stop'));
+      wire('remoteLoad', 'click', () => remoteCommand('load'));
+      wire('remotePlay', 'click', () => remoteCommand('play'));
+      wire('remoteStop', 'click', () => remoteCommand('stop'));
       renderRemoteButtons();
     } else {
       editorRemote = createEditorRemote({
@@ -976,11 +1007,11 @@ async function loadFiles(files) {
 // / diagnostics all live in sections hidden by the pop-out CSS,
 // and whose result never left the pop-out — is why the button
 // appeared dead (「効いてない」).
-$('loadText').addEventListener('click', () => {
+wire('loadText', 'click', () => {
   if (IS_POPUP) { remoteCommand('load'); return; }
   loadFromEditor();
 });
-$('loadDemo').addEventListener('click', async () => {
+wire('loadDemo', 'click', async () => {
   try {
     const text = await (await fetch('demo.mml')).text();
     editorFileName = 'demo.mml'; // demo.mml is UTF-8 (fetch().text())
@@ -995,12 +1026,12 @@ $('loadDemo').addEventListener('click', async () => {
     $('status').textContent = 'デモの読み込みに失敗しました';
   }
 });
-$('mmlFile').addEventListener('change', async (e) => {
+wire('mmlFile', 'change', async (e) => {
   const files = [...e.target.files];
   e.target.value = '';
   if (files.length) await loadFiles(files);
 });
-$('sampleFiles').addEventListener('change', async (e) => {
+wire('sampleFiles', 'change', async (e) => {
   await addSampleFiles(e.target.files);
   e.target.value = '';
 });
@@ -1037,7 +1068,7 @@ function editorMmlBytes() {
     log(`⚠ Shift_JIS に変換できない文字 ${replaced} 件を ? に置き換えました`);
   return bytes;
 }
-$('downloadMml').addEventListener('click', () => {
+wire('downloadMml', 'click', () => {
   if (!ta.value.trim()) { log('⚠ ダウンロードするMMLがエディタにありません'); return; }
   const name = editorFileName || 'song.mml';
   const bytes = editorMmlBytes();
@@ -1046,7 +1077,7 @@ $('downloadMml').addEventListener('click', () => {
 });
 // The editor MML plus exactly the samples the current song uses
 // (the ● ones), as one store-format ZIP (src/zip-store.js).
-$('downloadBundle').addEventListener('click', () => {
+wire('downloadBundle', 'click', () => {
   if (!ta.value.trim()) { log('⚠ ダウンロードするMMLがエディタにありません'); return; }
   const mmlName = editorFileName || 'song.mml';
   const entries = [{ name: mmlName, data: editorMmlBytes() }];
@@ -1061,7 +1092,7 @@ $('downloadBundle').addEventListener('click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v17');
+  await ctx.audioWorklet.addModule('worklet.js?v=v18');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1100,11 +1131,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v17')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v18')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v17')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v18')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -1136,21 +1167,26 @@ function stopPlayback() {
   $('status').textContent = '停止';
   if (editorRemote) editorRemote.broadcastPlayState({ playing: false });
 }
-$('play').addEventListener('click', () => { startPlayback(); });
-$('stop').addEventListener('click', () => { stopPlayback(); });
-$('vol').addEventListener('input', () => { if (gainNode) gainNode.gain.value = $('vol').value / 100; });
+wire('play', 'click', () => { startPlayback(); });
+wire('stop', 'click', () => { stopPlayback(); });
+wire('vol', 'input', () => { if (gainNode) gainNode.gain.value = $('vol').value / 100; });
 
-// ---------- WAV export (v17, user request 2026-12-24) ----------
+// ---------- WAV export (v17, user request 2026-12-24;
+// v18: loop songs export as 2 loops + fade-out) ----------
 // Render the loaded song offline (src/wav-export.js drives the
 // real engine headlessly) and download it as a 16-bit WAV. The
 // init message is the SAME one startPlayback sends — current
 // module slider gains included, so the file carries the mix the
-// user is hearing — except the channel streams are the one-pass
-// form: a song whose channels loop at their own ¥ points would
-// never end, so the export is one pass (to every channel's own
-// end) plus the release tail. The master volume slider is a
-// monitoring control and is not baked in. Every outcome (start /
-// done / failure) is stated in the log and the status line.
+// user is hearing. Non-loop songs use the one-pass channel form
+// (every channel to its own end) plus the release tail. A song
+// whose channels loop at their own ¥ points would never end, so
+// its export renders the REALTIME loop form for exactly two
+// loops — the first pass plus one full loop body (from the
+// earliest channel loop point to the song end) — and fades the
+// last seconds out to zero (user proposal, 2026-12-24). The
+// master volume slider is a monitoring control and is not baked
+// in. Every outcome (start / done / failure) is stated in the
+// log and the status line.
 function exportFileBase() {
   let base = ((current && current.song && current.song.title) || '').trim()
     || (current ? current.name : '') || 'song';
@@ -1174,22 +1210,40 @@ async function exportWavFile() {
     // the worklet scope, and the offline renderer needs the bytes
     // in the init message just the same.
     if (!ensureNode.wasmBinary) {
-      try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v17')).arrayBuffer(); }
+      try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v18')).arrayBuffer(); }
       catch { ensureNode.wasmBinary = null; }
     }
     if (!ensureNode.fmgenWasmBinary) {
-      try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v17')).arrayBuffer(); }
+      try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v18')).arrayBuffer(); }
       catch { ensureNode.fmgenWasmBinary = null; }
     }
-    const hasLoop = current.song.channels.some(
+    const loopChans = current.song.channels.filter(
       c => c.loopTick !== null && c.loopTick !== undefined && c.totalTicks > c.loopTick);
-    log(`💾 WAV書き出しを開始: ${current.name}（1パス分${hasLoop ? '・この曲のチャンネル毎ループは繰り返しません' : ''}、モジュール別ボリュームを反映／音量スライダーは含みません）`);
+    const hasLoop = loopChans.length > 0;
+    // Two loops (v18): the first pass plus one more pass of the
+    // loop body. The loop body starts at the earliest channel
+    // loop point; its length in seconds comes from the tempo map,
+    // and the engine renders its genuine per-channel loop form
+    // for exactly that span. The fade-out covers the last
+    // fadeSec of the span (see wav-export.js for the cap rule).
+    let loopOpt = {};
+    if (hasLoop) {
+      const loopStartTick = Math.min(...loopChans.map(c => c.loopTick));
+      const songSec = tickToSec(current.song, current.built.totalTicks);
+      const spanSec = songSec - tickToSec(current.song, loopStartTick);
+      const totalSec = songSec + spanSec;
+      const fadeSec = fadeSecondsFor(totalSec);
+      loopOpt = { loops: true, maxSeconds: totalSec, fadeSeconds: fadeSec };
+      log(`💾 WAV書き出しを開始: ${current.name}（2ループ分＋末尾フェードアウト ${fadeSec.toFixed(1)} 秒、モジュール別ボリュームを反映／音量スライダーは含みません）`);
+    } else {
+      log(`💾 WAV書き出しを開始: ${current.name}（1パス分＋余韻、モジュール別ボリュームを反映／音量スライダーは含みません）`);
+    }
     $('status').textContent = 'WAV書き出し中…';
     const result = await renderSongToWav({
       init: {
         type: 'init',
         modules: current.built.modules,
-        channels: workletChannels(current.song, current.built, { loops: false }),
+        channels: workletChannels(current.song, current.built, { loops: loopOpt.loops === true }),
         setupOps: current.built.setupOps,
         tempoMap: current.built.tempoMap,
         totalTicks: current.built.totalTicks,
@@ -1201,6 +1255,8 @@ async function exportWavFile() {
         neutralMix: current.source !== 'preset',
         moduleGains: userGainsForInit(),
       },
+      maxSeconds: loopOpt.maxSeconds,
+      fadeSeconds: loopOpt.fadeSeconds,
       onProgress: (r) => {
         $('progFill').style.width = Math.floor(r * 100) + '%';
         $('status').textContent = `WAV書き出し中… ${Math.floor(r * 100)}%`;
@@ -1208,7 +1264,9 @@ async function exportWavFile() {
     });
     const name = exportFileBase() + '.wav';
     downloadBlob(new Blob([result.bytes], { type: 'audio/wav' }), name);
-    log(`⬇ WAVを書き出しました: ${name}（${result.seconds.toFixed(1)} 秒＝曲 ${result.songSeconds.toFixed(1)} 秒＋余韻 / 44.1kHz ステレオ 16bit / ${(result.bytes.length / 1024).toFixed(0)} KB / ピーク ${result.peak.toFixed(3)}）`);
+    log(hasLoop
+      ? `⬇ WAVを書き出しました: ${name}（${result.seconds.toFixed(1)} 秒＝2ループ分（1パス ${result.songSeconds.toFixed(1)} 秒）・末尾 ${result.fadeSeconds.toFixed(1)} 秒フェードアウト / 44.1kHz ステレオ 16bit / ${(result.bytes.length / 1024).toFixed(0)} KB / ピーク ${result.peak.toFixed(3)}）`
+      : `⬇ WAVを書き出しました: ${name}（${result.seconds.toFixed(1)} 秒＝曲 ${result.songSeconds.toFixed(1)} 秒＋余韻 / 44.1kHz ステレオ 16bit / ${(result.bytes.length / 1024).toFixed(0)} KB / ピーク ${result.peak.toFixed(3)}）`);
     $('status').textContent = 'WAV書き出し完了';
   } catch (e) {
     log('⚠ WAV書き出し失敗: ' + (e && e.message || e));
@@ -1219,7 +1277,18 @@ async function exportWavFile() {
     $('progFill').style.width = '0%';
   }
 }
-$('exportWav').addEventListener('click', () => { exportWavFile(); });
+wire('exportWav', 'click', () => { exportWavFile(); });
+
+// Wiring report (v18): if any control's element was missing
+// (stale/mixed page — see the wire() guard at the top), say so
+// loudly and tell the user how to recover, instead of leaving
+// the dead controls unexplained.
+if (missingWiring.length) {
+  const missing = [...new Set(missingWiring)].join(', ');
+  log(`⚠ ページの要素が見つかりませんでした: ${missing} — 古いキャッシュのページと新しいスクリプトが混ざっている可能性があります。Ctrl+Shift+R で再読み込みしてください`);
+  const st = $('status');
+  if (st) st.textContent = 'ページの読み込みが不完全です（Ctrl+Shift+R で再読み込みしてください）';
+}
 
 renderEditor();
 if (!IS_POPUP) loadPresets(); // the pop-out is editor-only: no presets/playback
