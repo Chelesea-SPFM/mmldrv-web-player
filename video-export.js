@@ -20,14 +20,28 @@
 // have: webCodecsAvailable() reports it and exportSongToMp4
 // refuses with a clear error when unavailable (the UI disables
 // the video tab in that case; the player itself keeps working).
+//
+// v22 fix (2026-12-25, field report: "the exported MP4 has video
+// but no sound"): the AAC encoder configuration now requests the
+// RAW AAC bitstream format — see audioEncoderConfig below. v21
+// configured the AudioEncoder without the `aac.format`
+// extension, whose default is 'adts', so Chrome emitted
+// ADTS-framed chunks and the muxer stored them verbatim as MP4
+// samples. MP4 samples must be raw access units, so no player
+// could decode the audio track: the file looked successful
+// (chunks existed, all boxes valid) yet played silent. The
+// output callback also strips ADTS framing defensively, the
+// encoder configs are preflighted with isConfigSupported, and
+// exportSongToMp4 refuses to hand back a file whose audio track
+// is empty or grossly shorter than the video (assertExportComplete).
 
-import { APP_VERSION } from './version.js?v=v21';
+import { APP_VERSION } from './version.js?v=v22';
 import {
   EXPORT_SAMPLE_RATE, loadEngineClass, renderSongToPcm,
   applyFadeOut, audibleFrames, loopBudget,
-} from './wav-export.js?v=v21';
-import { Mp4Muxer } from './mp4-muxer.js?v=v21';
-import { tickToSec } from './compiler.js?v=v21';
+} from './wav-export.js?v=v22';
+import { Mp4Muxer } from './mp4-muxer.js?v=v22';
+import { tickToSec } from './compiler.js?v=v22';
 
 // Generation marker (same pattern as wav-export, v19): app.js
 // compares this against its own APP_VERSION before every video
@@ -66,6 +80,74 @@ export function videoBitrateFor(width, height, fps) {
   return fps > 30 ? 8000000 : 5000000;
 }
 export const VIDEO_AUDIO_BITRATE = 192000;
+
+// ---------- AAC encoder configuration / ADTS handling ----------
+// The WebCodecs AAC registration extends AudioEncoderConfig with
+// `aac: { format }`, and the DEFAULT format is 'adts': an encoder
+// configured without it emits chunks that each carry an ADTS
+// header (7 bytes, or 9 with CRC). MP4 audio samples must be RAW
+// AAC access units, so the raw format has to be requested
+// explicitly — this is the v22 root-cause fix. The configuration
+// is a pure function so the verification can pin its shape.
+export function audioEncoderConfig(sampleRate, channels, bitrate) {
+  return {
+    codec: 'mp4a.40.2',
+    sampleRate,
+    numberOfChannels: channels,
+    bitrate,
+    aac: { format: 'aac' },
+  };
+}
+
+// Defensively strip ADTS framing from an encoded chunk. Walks
+// whole ADTS frames while the 12-bit syncword (0xFFF) is present
+// and returns the concatenated raw access units. Input that does
+// not start with a valid ADTS sync — or whose frame lengths do
+// not line up — is returned unchanged, so raw chunks pass through
+// byte-identical. Returns { data, stripped, frames }.
+export function stripAdtsFrames(bytes) {
+  const unchanged = { data: bytes, stripped: false, frames: 0 };
+  if (!bytes || bytes.length < 7) return unchanged;
+  const isSync = (o) => bytes[o] === 0xff && (bytes[o + 1] & 0xf0) === 0xf0;
+  if (!isSync(0)) return unchanged;
+  const parts = [];
+  let off = 0, frames = 0;
+  while (off + 7 <= bytes.length && isSync(off)) {
+    const headerLen = (bytes[off + 1] & 0x01) ? 7 : 9; // protection_absent ? no CRC : CRC16
+    const frameLen = ((bytes[off + 3] & 0x03) << 11)
+      | (bytes[off + 4] << 3) | ((bytes[off + 5] & 0xe0) >> 5);
+    if (frameLen <= headerLen || off + frameLen > bytes.length) return unchanged;
+    parts.push(bytes.subarray(off + headerLen, off + frameLen));
+    off += frameLen;
+    frames++;
+  }
+  if (!frames || off !== bytes.length) return unchanged;
+  let n = 0;
+  for (const p of parts) n += p.length;
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return { data: out, stripped: true, frames };
+}
+
+// Completion guard for the encode pass: a "successful" export
+// must actually contain both tracks, and the audio the encoder
+// reported (sum of its chunk durations) must cover the video's
+// length. v21 had no such check, so an audio track players could
+// not use still surfaced as a success; an empty or truncated one
+// must fail loudly instead of producing a silent file.
+export function assertExportComplete({ videoSamples, audioSamples, audioSeconds, videoSeconds }) {
+  if (!videoSamples)
+    throw new Error('動画書き出し: 映像がエンコードされませんでした（映像サンプル 0 件）');
+  if (!audioSamples)
+    throw new Error('動画書き出し: 音声がエンコードされませんでした（音声サンプル 0 件）。音のない動画は出力しません');
+  if (Number.isFinite(audioSeconds) && Number.isFinite(videoSeconds)) {
+    if (audioSeconds < videoSeconds - 0.5)
+      throw new Error(`動画書き出し: 音声が映像より大幅に短くなっています（音声 ${audioSeconds.toFixed(2)} 秒 / 映像 ${videoSeconds.toFixed(2)} 秒）。音のない動画は出力しません`);
+    if (audioSeconds > videoSeconds + 1.0)
+      throw new Error(`動画書き出し: 音声が映像より大幅に長くなっています（音声 ${audioSeconds.toFixed(2)} 秒 / 映像 ${videoSeconds.toFixed(2)} 秒）`);
+  }
+}
 
 // ---------- time helpers ----------
 // Invert tickToSec by binary search (tempoMap-aware) — same
@@ -381,7 +463,32 @@ export async function exportSongToMp4({
     sampleRate: sr, channels: 2, maxBitrate: audioBitrate, avgBitrate: audioBitrate,
   });
 
+  // Preflight BOTH encoder configurations (v22): an unsupported
+  // configuration must fail the export here with a clear message,
+  // never degrade into a video-only file. The config object the
+  // browser returns as supported is the one we configure with.
+  const videoCfg = {
+    codec: avcCodecString(width, height, fps),
+    width, height, bitrate: videoBitrate, framerate: fps,
+    avc: { format: 'avc' }, latencyMode: 'quality',
+  };
+  const audioCfg = audioEncoderConfig(sr, 2, audioBitrate);
+  if (typeof VideoEncoder.isConfigSupported === 'function') {
+    const s = await VideoEncoder.isConfigSupported(videoCfg);
+    if (!s.supported)
+      throw new Error(`動画書き出し: このブラウザは H.264 映像エンコード（${videoCfg.codec} / ${width}x${height}）に対応していません`);
+    if (s.config) { videoCfg.codec = s.config.codec || videoCfg.codec; }
+  }
+  if (typeof AudioEncoder.isConfigSupported === 'function') {
+    const s = await AudioEncoder.isConfigSupported(audioCfg);
+    if (!s.supported)
+      throw new Error('動画書き出し: このブラウザは AAC 音声エンコード（mp4a.40.2）に対応していません。音のない動画は出力しません');
+    if (s.config) { audioCfg.codec = s.config.codec || audioCfg.codec; }
+  }
+
   let encError = null;
+  let audioAdtsStripped = 0;
+  let audioDurationUs = 0; // encoder-reported audio length (chunk durations)
   const venc = new VideoEncoder({
     output: (chunk, meta) => {
       try {
@@ -394,24 +501,36 @@ export async function exportSongToMp4({
     },
     error: (e) => { encError = e; },
   });
-  venc.configure({
-    codec: avcCodecString(width, height, fps),
-    width, height, bitrate: videoBitrate, framerate: fps,
-    avc: { format: 'avc' }, latencyMode: 'quality',
-  });
+  venc.configure(videoCfg);
   const aenc = new AudioEncoder({
     output: (chunk) => {
       try {
-        const b = new Uint8Array(chunk.byteLength);
+        let b = new Uint8Array(chunk.byteLength);
         chunk.copyTo(b);
+        // The config requests raw AAC (aac.format 'aac'), but if
+        // an implementation still hands back ADTS-framed chunks,
+        // strip the framing: MP4 samples must be raw access units
+        // (v21 stored ADTS frames verbatim and the audio track
+        // was undecodable — the "video but no sound" report).
+        const stripped = stripAdtsFrames(b);
+        if (stripped.stripped) { audioAdtsStripped += stripped.frames; b = stripped.data; }
+        if (!b.length) throw new Error('動画書き出し: 音声エンコード結果が空のチャンクでした');
+        audioDurationUs += chunk.duration != null
+          ? chunk.duration : Math.round(1024 * 1e6 / sr);
         mux.addSample(at, b, { duration: 1024, key: true }); // AAC AU = 1024 samples
       } catch (e) { encError = e; }
     },
     error: (e) => { encError = e; },
   });
-  aenc.configure({ codec: 'mp4a.40.2', sampleRate: sr, numberOfChannels: 2, bitrate: audioBitrate });
-  // Prefer the encoder's own AudioSpecificConfig when provided.
-  if (aenc.config && aenc.config.description) at.asc = new Uint8Array(aenc.config.description);
+  aenc.configure(audioCfg);
+  // The audio track's AudioSpecificConfig is synthesized by the
+  // muxer from sampleRate/channels (audioSpecificConfig in
+  // mp4-muxer.js — for AAC-LC 44.1kHz stereo that is 0x1210,
+  // byte-identical to what Chromium reports). An encoder-provided
+  // description is deliberately NOT embedded: WebCodecs encoders
+  // expose no readable config, and on some engines the metadata
+  // description is a full ES_Descriptor "magic cookie" rather
+  // than a bare ASC, which would corrupt the esds if embedded.
 
   let canvas, g;
   if (typeof OffscreenCanvas !== 'undefined') {
@@ -500,11 +619,21 @@ export async function exportSongToMp4({
     const last = at.samples[at.samples.length - 1];
     last.duration = Math.max(1, last.duration - (booked - pcm.frames));
   }
+  // Completion guard (v22): both tracks must be present and the
+  // encoder-reported audio length must cover the video — a silent
+  // or truncated soundtrack fails the export instead of shipping.
+  assertExportComplete({
+    videoSamples: vt.samples.length,
+    audioSamples: at.samples.length,
+    audioSeconds: audioDurationUs / 1e6,
+    videoSeconds: pcm.seconds,
+  });
   if (onProgress) onProgress(0.99);
   const data = mux.finalize();
   if (onProgress) onProgress(1);
   return {
     data, seconds: pcm.seconds, frames: totalFrames,
     width, height, fps, videoSamples: vt.samples.length, audioSamples: at.samples.length,
+    audioAdtsStripped,
   };
 }

@@ -14,20 +14,20 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v21';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v21';
-import { highlightText, markSelection } from './editor-highlight.js?v=v21';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v21';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v21';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v21';
-import { APP_VERSION } from './version.js?v=v21';
-import { mixGainsFor } from './mix-gains.js?v=v21';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v21';
-import { encodeSjis } from './sjis-encode.js?v=v21';
-import { createStoreZip } from './zip-store.js?v=v21';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v21';
-import * as wavExportModule from './wav-export.js?v=v21';
-import * as videoExportModule from './video-export.js?v=v21';
+import { tickToSec } from './compiler.js?v=v22';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v22';
+import { highlightText, markSelection } from './editor-highlight.js?v=v22';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v22';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v22';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v22';
+import { APP_VERSION } from './version.js?v=v22';
+import { mixGainsFor } from './mix-gains.js?v=v22';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v22';
+import { encodeSjis } from './sjis-encode.js?v=v22';
+import { createStoreZip } from './zip-store.js?v=v22';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v22';
+import * as wavExportModule from './wav-export.js?v=v22';
+import * as videoExportModule from './video-export.js?v=v22';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -1246,7 +1246,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v21');
+  await ctx.audioWorklet.addModule('worklet.js?v=v22');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1304,11 +1304,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v21')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v22')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v21')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v22')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -1573,11 +1573,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v21')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v22')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v21')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v22')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }
