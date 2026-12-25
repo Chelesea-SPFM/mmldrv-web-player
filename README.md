@@ -86,3 +86,4 @@ Chrome で http://127.0.0.1:8765/ を開いてください。
   `ymfm-LICENSE.txt`）
 - 本プレイヤー本体（MML コンパイラ／ドライバ／UI）は mmldrv2 の
   MML 仕様を独自に再実装したものです
+- mmldrv2       Copyright(C) 2024- gasshi

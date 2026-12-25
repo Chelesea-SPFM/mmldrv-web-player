@@ -298,7 +298,7 @@ ul.samples li{padding:2px 0}
 <div class="console">
 <div class="cbar">
 <span class="cdot" style="background:#ff5f57"></span><span class="cdot" style="background:#febc2e"></span><span class="cdot" style="background:#28c840"></span>
-<span class="cbrand"><b>MMLDRV</b> PLAYER <span class="cver" id="appVersion">v25</span> — fmgen engine</span>
+<span class="cbrand"><b>MMLDRV</b> PLAYER <span class="cver" id="appVersion">v26</span> — fmgen engine</span>
 </div>
 <div class="deck">
 <div class="deck-main">
@@ -555,6 +555,7 @@ ul.samples li{padding:2px 0}
 <h2 style="font-size:15px;margin:0 0 10px;color:var(--sub);letter-spacing:.05em">クレジット・ライセンス</h2>
 <p class="note">FM音源コア「fmgen」は cisc 氏作（FM Sound Generator, Copyright (C) cisc 1998, 2003）です。本プレイヤーでは fmgen 008 のソースコードを無改変で使用し、WebAssembly 化のための wrapper とアダプタのみを本プロジェクトが追加しています。ライセンス条件の原文は <a href="fmgen-readme.txt">fmgen readme（原文）</a>、クレジットと追加・変更点の明示は <a href="fmgen-CREDITS.txt">fmgen CREDITS</a> をご覧ください。<br>
 FM音源コア「ymfm」は Aaron Giles 氏作です（BSD 3-Clause License、<a href="ymfm-LICENSE.txt">ライセンス全文</a>）。<br>
+<span style="white-space:pre">mmldrv2       Copyright(C) 2024- gasshi</span><br>
 このプレイヤーは mmldrv2 のMML仕様をブラウザ上に再実装したもので、無償・非商用で公開しています。再生できる曲のデータは同梱していません。お手持ちのMMLを貼り付けてお使いください。</p>
 </section>
 <p class="note notes">このページは静的ホスティング（GitHub Pages 等）で動作します。AudioWorklet のため http(s) での配信が必要です（file:// では動きません）。ローカルで試す場合は、このフォルダで <code>python3 -m http.server 8765</code> を起動し、Chromeで <code>http://127.0.0.1:8765/</code> を開いてください。</p>
@@ -614,5 +615,5 @@ window.addEventListener('load', () => {
   }, 300);
 });
 </script>
-<script type="module" src="app.js?v=v25"></script>
+<script type="module" src="app.js?v=v26"></script>
 </body></html>

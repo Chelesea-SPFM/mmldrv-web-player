@@ -9,13 +9,13 @@
 // Ops are dispatched in segments between op timestamps
 // (sample-accurate to the op, rendering in sub-blocks).
 
-import { YM2151Core, YM2608Core } from './fm-core.js?v=v25';
-import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v25';
-import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v25';
-import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v25';
-import { SPWFx } from './spw-fx.js?v=v25';
-import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v25';
-import { QUARTER } from './compiler.js?v=v25';
+import { YM2151Core, YM2608Core } from './fm-core.js?v=v26';
+import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v26';
+import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v26';
+import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v26';
+import { SPWFx } from './spw-fx.js?v=v26';
+import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v26';
+import { QUARTER } from './compiler.js?v=v26';
 
 // SPW rule-D tail fade (seconds), per sample class: after key-off the
 // voice plays out the current sample pass, but under a raised-cosine
@@ -289,6 +289,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
         data: s, pos: 0, rate: op.rate * (s.rate / sampleRate), rateScale: s.rate / sampleRate,
         loopInfo: spwLoopInfo(op.file, s),
         module: op.module, ch: op.ch,
+        clsGain,
         gainL: op.gainL * clsGain, gainR: op.gainR * clsGain,
         gateLeft: Math.round(op.gateTicks * (60 / (this.tempoAt(op.tick) * QUARTER)) * sampleRate),
         fadeSec: SPW_TAIL_FADE_SEC[sampleClass(op.file)],
@@ -302,11 +303,16 @@ class MMLDrvEngine extends AudioWorkletProcessor {
       if (v) v.rate = op.rate * v.rateScale;
       return;
     }
+    if (op.type === 'spwGain') { // SPW volume LFO (v26): gain update of the live voice
+      const v = this.voices.find(v => v.module === op.module && v.ch === op.ch);
+      if (v) { v.gainL = op.gainL * (v.clsGain ?? 1); v.gainR = op.gainR * (v.clsGain ?? 1); }
+      return;
+    }
     if (!entry || !entry.core) return;
     const core = entry.core;
     if (op.addr !== undefined) core.write(op.addr, op.data);
     else if (op.type === 'vib') core.setVib(op.ch - 1, op.depthSt, op.rateHz, op.delaySec || 0, op.riseSec || 0);
-    else if (op.type === 'ssgEnv') core.ssg.setSoftEnv(op.ch, op.env, op.vol127 ?? 127, op.gateSec || 0);
+    else if (op.type === 'ssgEnv') core.ssg.setSoftEnv(op.ch, op.env, op.vol127 ?? 127, op.gateSec || 0, op.envInt);
     else if (op.type === 'ssgMixerCh') core.ssg.setChannelMode(op.ch, op.mode);
     else if (op.type === 'ssgVib') core.ssg.setVib(op.ch, op.depthSt, op.rateHz, op.delaySec || 0, op.riseSec || 0);
     // 'missingSample' is ignored here (counted on main thread)
@@ -319,7 +325,8 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     if (!this.envStates) this.envStates = new Map();
     const key = op.module + ':' + op.ch;
     let e = this.envStates.get(key);
-    if (!e) { e = createPcmEnv(op.env); this.envStates.set(key, e); }
+    if (!e) { e = createPcmEnv(op.env, op.envInt); this.envStates.set(key, e); }
+    else if (op.envInt !== undefined) e.interval = Math.max(1, op.envInt) / 1000; // ESP (v26)
     triggerPcmEnv(e);
     return e;
   }

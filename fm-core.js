@@ -244,12 +244,13 @@ export class SSGCore {
   // channel's non-FM 0..127 volume. The previous implementation used
   // FM attack/decay time constants AND read the fields in the wrong
   // order (env[2] as SR, env[4] as SL). See docs/SRC_TRUTH.md.
-  setSoftEnv(ch, env, vol127, gateSec) {
+  setSoftEnv(ch, env, vol127, gateSec, intervalTicks) {
     if (!env) { this.softEnv[ch] = null; return; }
     this.softEnv[ch] = {
       ar: env[0] & 31, dr: env[1], sl: env[2] & 15, sr: env[3], rr: env[4] & 15,
       chanVol: vol127 ?? 127, vol: 0, step: 1, timer: 0, t: 0,
       gateSec: gateSec ?? Infinity,
+      interval: Math.max(1, intervalTicks ?? 20) / 1000, // ESP (v26)
     };
   }
   softEnvLevel(ch, dt) {
@@ -281,7 +282,7 @@ export class SSGCore {
           else { e.vol -= ENV_PARAM15[e.rr]; if (e.vol <= 0) { e.vol = 0; e.step = 5; } }
           break;
       }
-      e.timer += 0.020;
+      e.timer += e.interval ?? 0.020;
     }
     const lvl = Math.max(0, Math.min(15, Math.trunc(15 * e.vol * e.chanVol / 16129)));
     return SSG_VOL[lvl];

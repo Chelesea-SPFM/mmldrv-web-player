@@ -47,9 +47,9 @@
 // Before this wiring, setVib() here just counted and dropped every
 // call, so all vibrato disappeared from the fmgen renders (HYDDRA
 // uses L1 on its main FM parts, VALKEN too).
-import { SSGCore, ENV_PARAM32, ENV_PARAM15 } from './fm-core.js?v=v25';
-import { midiToKCKF } from './ym2151.js?v=v25';
-import { freqToFnum } from './ym2608.js?v=v25';
+import { SSGCore, ENV_PARAM32, ENV_PARAM15 } from './fm-core.js?v=v26';
+import { midiToKCKF } from './ym2151.js?v=v26';
+import { freqToFnum } from './ym2608.js?v=v26';
 // The Emscripten glue is pulled in by STATIC import: AudioWorklet-
 // GlobalScope forbids import() (dynamic import), which the previous
 // loadFmgen() relied on -- in a real browser both WASM cores failed
@@ -57,7 +57,7 @@ import { freqToFnum } from './ym2608.js?v=v25';
 // JS approximation core (2026-12-22, found by live-site testing;
 // the Node verification harness cannot detect this because import()
 // and fetch() exist there).
-import fmgenFactory from './fmgen.js?v=v25';
+import fmgenFactory from './fmgen.js?v=v26';
 
 const VIB_CHUNK = 256;
 const KC_CODE_TO_SEMI = [1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11, 12, 13]; // inverse of driver KC table
@@ -99,12 +99,13 @@ class VibState {
 // gate-boundary evaluation granularity matches SSGCore's per-sample
 // advance to within one envelope action (actions fire every 20 ms).
 export class SsgEnvMachine {
-  constructor(env, vol127, gateSec) {
+  constructor(env, vol127, gateSec, intervalTicks) {
     this.ar = env[0] & 31; this.dr = env[1]; this.sl = env[2] & 15;
     this.sr = env[3]; this.rr = env[4] & 15;
     this.chanVol = vol127 ?? 127;
     this.vol = 0; this.step = 1; this.timer = 0; this.t = 0;
     this.gateSec = gateSec ?? Infinity;
+    this.interval = Math.max(1, intervalTicks ?? 20) / 1000; // ESP (v26)
   }
   advance(dt) {
     let left = dt;
@@ -135,7 +136,7 @@ export class SsgEnvMachine {
             else { this.vol -= ENV_PARAM15[this.rr]; if (this.vol <= 0) { this.vol = 0; this.step = 5; } }
             break;
         }
-        this.timer += 0.020;
+        this.timer += this.interval ?? 0.020;
       }
     }
     return Math.max(0, Math.min(15, Math.trunc(15 * this.vol * this.chanVol / 16129)));
@@ -172,8 +173,8 @@ export class FmgenSsgFacade {
       | ((mode & 1) ? 0 : (1 << ch)) | ((mode & 2) ? 0 : (1 << (3 + ch)));
     if (m !== this.mixer) { this.mixer = m; this._write(0x07, m); }
   }
-  setSoftEnv(ch, env, vol127, gateSec) {
-    this.env[ch] = env ? new SsgEnvMachine(env, vol127, gateSec) : null;
+  setSoftEnv(ch, env, vol127, gateSec, intervalTicks) {
+    this.env[ch] = env ? new SsgEnvMachine(env, vol127, gateSec, intervalTicks) : null;
     if (!env) this._volShadow[ch] = -1; // resync on the next plain volume write
   }
   setVib(ch, depthSt, rateHz, delaySec, riseSec = 0) {
@@ -397,7 +398,7 @@ export class YM2608FmgenCore {
       this._xL = new Float32Array(CHUNK); this._xR = new Float32Array(CHUNK);
       const f1 = this._ssgFm, f2 = this._ssgFm2;
       this._ssgBoth = {
-        setSoftEnv: (ch, env, vol127, gateSec) => { f1.setSoftEnv(ch, env, vol127, gateSec); f2.setSoftEnv(ch, env, vol127, gateSec); },
+        setSoftEnv: (ch, env, vol127, gateSec, intervalTicks) => { f1.setSoftEnv(ch, env, vol127, gateSec, intervalTicks); f2.setSoftEnv(ch, env, vol127, gateSec, intervalTicks); },
         setChannelMode: (ch, mode) => { f1.setChannelMode(ch, mode); f2.setChannelMode(ch, mode); },
         setVib: (ch, d, r, dl, rs) => { f1.setVib(ch, d, r, dl, rs); f2.setVib(ch, d, r, dl, rs); },
       };

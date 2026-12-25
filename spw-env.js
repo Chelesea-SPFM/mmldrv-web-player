@@ -22,12 +22,15 @@
 // The returned multiplier is envVol/127: the driver's output is
 // pan * trunc(127 * envVol * chanVol / 127^2) * Master / 127^2,
 // which is exactly envVol/127 times the no-envelope output.
-import { ENV_PARAM32, ENV_PARAM15 } from './fm-core.js?v=v25';
+import { ENV_PARAM32, ENV_PARAM15 } from './fm-core.js?v=v26';
 
-export function createPcmEnv(env) {
+export function createPcmEnv(env, intervalTicks = 20) {
   return {
     ar: env[0] & 31, dr: env[1], sl: env[2] & 15, sr: env[3], rr: env[4] & 15,
     vol: 0, step: 1, nextIn: 0,
+    // ESP (v26): the step interval in seconds -- the genuine
+    // dTimerInterval counts driver ticks (~1 ms each), default 20.
+    interval: Math.max(1, intervalTicks || 20) / 1000,
   };
 }
 
@@ -66,7 +69,7 @@ export function stepPcmEnv(e, keyOn, dtSec) {
         }
         break;
     }
-    e.nextIn += 0.020;
+    e.nextIn += e.interval ?? 0.020;
   }
   return e.vol / 127;
 }

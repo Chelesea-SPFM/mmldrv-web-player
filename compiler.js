@@ -13,6 +13,14 @@
 //   & ties, [ ]n loops with / escape, \ (U+00A5) loop point,
 //   t l o < > v V (+/-) q Q @ @P p D(detune) E(env) L(LFO) N F J
 //   {portamento}, w/P on SSG channels (as reg events), y raw register writes.
+// v26 (docs/COMMAND_AUDIT.md, from a full read of the genuine
+// mmlparser.cpp / mmldrv.cpp): chords (:), ONCE_Q (%n), decimal
+// tempos, |Q quantize modes / q in tick modes, |P pan modes, |<
+// octave swap applied, |m + m masks, |TL, RV, T tone move,
+// A/AC arpeggio, APL auto-portamento, ES/ESP/EG, S (SEMODE),
+// R rhythm volume, yXX, y/w on FM channels, genuine initial
+// volume (iVolume 64, iVol15 -1) and the RELATIVE_VOLUME /
+// VOLUME_UP-DOWN state rules.
 // Unsupported commands are counted in diagnostics, never fatal.
 // Source lines are tracked throughout: hard errors carry err.line
 // (1-based), and soft problems are reported in diagnostics.lineIssues
@@ -184,7 +192,8 @@ export function compileMML(text) {
   const chanData = new Map(); // "mod:ch" -> {module, ch, parts: [{text, line}]}
   const groupRefs = []; // G-line references, resolved after the parse (groups may be defined later in the file)
   let pendingTone = null; // {num, rows: []}
-  const flags = { volSwap: false, octSwap: false };
+  const flags = { volSwap: false, octSwap: false, qMode: 0, panMode: 0, tlMode: false };
+  const pendingMasks = []; // |m setup-mask specs, resolved once all |M lines are known
 
   const flushTone = () => {
     if (!pendingTone) return;
@@ -310,6 +319,22 @@ export function compileMML(text) {
     }
     if (s === '|V') { flushTone(); flags.volSwap = true; continue; }
     if (s === '|v') { flushTone(); flags.volSwap = false; continue; }
+    // Genuine setup directives (mmlparser.cpp setupParse), v26:
+    // |> / |< swap the octave-shift characters, |Q n the quantize
+    // mode, |P n the pan mode, |TL the FM TL mode, |m the setup
+    // channel masks. They are parser-global in the genuine parser
+    // too (member fields set during setupParse), so applying the
+    // final values to every channel matches for any file that puts
+    // its setup block before the channel lines, as real songs do.
+    if (s === '|>') { flushTone(); flags.octSwap = false; continue; }
+    if (s === '|<') { flushTone(); flags.octSwap = true; continue; }
+    if ((m = s.match(/^\|Q\s*(\d+)\s*$/))) { flushTone(); flags.qMode = Math.min(2, +m[1]); continue; }
+    if ((m = s.match(/^\|P\s*(\d+)\s*$/))) { flushTone(); flags.panMode = Math.min(2, +m[1]); continue; }
+    if (s === '|TL') { flushTone(); flags.tlMode = true; continue; }
+    if (s === '|F') { flushTone(); diag('pipe:|F');
+      song.diagnostics.lineIssues.push({ line: curLine, message: '|F（フレームモード）は未対応です。通常の tick として読みます' });
+      continue; }
+    if ((m = s.match(/^\|m\s+(.+)$/))) { flushTone(); pendingMasks.push(m[1].trim()); continue; }
     if (/^\|M\d/.test(s)) { flushTone();
       // Starts like a module definition but does not match the
       // |M<n> <type> form (e.g. trailing junk after the type token).
@@ -369,6 +394,36 @@ export function compileMML(text) {
   }
   flushTone();
   song.flags = flags;
+  // |m setup masks (genuine setupParse 'm'): "|m *" masks every
+  // channel of every module; "|m <mod> <ch,ch,...>" masks the listed
+  // channels of one module; a "!" before the list inverts it (mask
+  // everything EXCEPT the listed channels); "|m <mod> *" masks the
+  // whole module. The genuine parser resolves these against the
+  // modules defined so far; here they resolve against the final
+  // module table (lenient superset). Result: song.masks[mod] = array
+  // of 1-based channel numbers masked from the start.
+  {
+    const masks = {};
+    const chanCount = (mod) => {
+      const info = MODULE_TYPES[(song.moduleDefs[mod]?.token || '')];
+      return info ? info.channels : 0;
+    };
+    const allCh = (mod) => Array.from({ length: chanCount(mod) }, (_, i) => i + 1);
+    for (const spec of pendingMasks) {
+      if (spec === '*') { for (const mod of Object.keys(song.modules)) masks[mod] = allCh(+mod); continue; }
+      const mm = spec.match(/^(\d+)\s*(.*)$/);
+      if (!mm) continue;
+      const mod = +mm[1];
+      let rest = mm[2].trim();
+      if (!chanCount(mod)) continue;
+      if (rest === '*') { masks[mod] = allCh(mod); continue; }
+      let invert = false;
+      if (rest.startsWith('!')) { invert = true; rest = rest.slice(1).trim(); }
+      const listed = rest.split(',').map(x => parseInt(x, 10)).filter(n => n >= 1 && n <= chanCount(mod));
+      masks[mod] = invert ? allCh(mod).filter(c => !listed.includes(c)) : [...new Set([...(masks[mod] || []), ...listed])];
+    }
+    if (Object.keys(masks).length) song.masks = masks;
+  }
 
   // ---- per-channel tokenize ----
   const tempoAt = new Map();
@@ -380,9 +435,19 @@ export function compileMML(text) {
     ch.firstLine = ch.parts.length ? ch.parts[0].line : null;
     if (!(ch.module in song.modules))
       song.diagnostics.lineIssues.push({ line: ch.firstLine, message: `モジュール M${ch.module} が |M で定義されていません（このチャンネルは鳴りません）` });
+    // Channel type for the volume conversions that depend on it in
+    // the genuine sequencer (FM channels convert v through VOL_TBL,
+    // SSG/PCM channels through trunc(step*127/15) -- the drivers
+    // recompute the non-FM value from the note's vStep, so the
+    // compiler only needs the distinction for the relative-volume
+    // derivation in compileChannel).
+    const chanType = chip === 'YM2151' ? 'FM'
+      : chip === 'YM2608' ? (ch.ch <= 6 ? 'FM' : ch.ch <= 9 ? 'SSG' : 'PCM')
+      : (chip === 'SPW' || chip === 'SPPCM') ? 'PCM' : null;
+    ch.maskedInit = !!((song.masks || {})[ch.module] || []).includes(ch.ch);
     let evs;
     try {
-      evs = compileChannel(ch.parts.map(p => p.text).join(''), song, diag); // channel stream is continuous across lines (ties can cross line breaks)
+      evs = compileChannel(ch.parts.map(p => p.text).join(''), song, diag, chanType); // channel stream is continuous across lines (ties can cross line breaks)
     } catch (e) {
       // Token-level errors cannot be attributed to an exact line (the
       // stream is macro/loop-expanded), so use the channel's first
@@ -438,18 +503,30 @@ export function compileMML(text) {
   return song;
 }
 
-function compileChannel(src, song, diag) {
+function compileChannel(src, song, diag, chanType) {
   const events = [];
+  const flags = song.flags || {};
   const st = {
     tick: 0, oct: 4, len: 4, vol: 12, volScale: 15, q: 8, qTick: null,
     tone: null, detune: 0, transpose: 0, pan: 3, panLR: null,
     env: null, lfo: null, ef: null, loopTick: null, ended: false,
-    // Player-side volume state (mmldrv.cpp): iVolume is the 0..127
-    // value every chip driver consumes; iVol15 is the 0..15 step the
-    // VOLUME15 command indexes VOL_TBL with. The player starts at
-    // iVolume 127 (SoundModule init); both test songs set v before
-    // their first note, so the initial values never reach a note.
-    iVol15: 15, iVolume: 127,
+    // Player-side volume state (mmldrv.cpp playStart, lines 469-475):
+    // channels start at iVolume 64 with iVol15 = -1 (the sentinel a
+    // direct V command also leaves: "no v-step in effect"). iVol15
+    // here is null for that sentinel; a v command stores the step.
+    // VOL_TBL conversion of a step is the FM value of iVolume; SSG /
+    // SPW drivers recompute their non-FM iVolume from vStep.
+    iVol15: null, iVolume: 64,
+    // v26 command state (docs/COMMAND_AUDIT.md): RV parse-time offset
+    // for absolute v values, ONCE_Q (%n), tone move (T), arpeggio
+    // (A/AC), auto-portamento (APL), envelope interval (ESP), and
+    // the previous note's pitch for APL (null = no previous note,
+    // which is also the state an APL command itself resets to).
+    relVol: 0, onceQ: null, onceGate: null,
+    toneMove: 0, arp: null, arpCount: 0, autoPol: null, prevMidi: null,
+    spEnv: null,   // ES state {mode,typ,p1,p2} while a special envelope is active
+    envOff: false, // ES turns the soft envelope off (bEnv = false) until the next E
+    envInt: 20,
   };
   let s = expandLoops(src);
 
@@ -533,31 +610,50 @@ function compileChannel(src, song, diag) {
     return total;
   };
 
-  // Gate time per the original player (mmldrv.cpp MmlDrv::tick): in
-  // Q mode the gate is (len/8)*Q with the INTEGER division by 8 done
-  // FIRST (so an l16 note at q6 gates 36 ticks, not 48*6/8=36 -- same
-  // here, but an l32 at q6 gates 18, not 24*6/8=18; the difference
-  // bites at lengths not divisible by 8, e.g. dotted or % lengths);
-  // in QTICK mode (Q command) the gate is len-qTick, floored at 1.
+  // Gate time per the original player (mmldrv.cpp drive(), TONE
+  // case): with a pending ONCE_Q the gate IS the once value (the
+  // caller has already replaced the length with it too); in QTICK
+  // mode (Q command, or q under |Q1/|Q2) the gate is len-qTick,
+  // floored at 1 -- but only while qTick > 0: Q0 leaves iQ = 8 in
+  // effect, so the gate falls back to the Q formula (dur/8)*8. In
+  // Q mode the gate is (len/8)*Q with the INTEGER division by 8
+  // done FIRST (so an l32 note at q6 gates 18, not 24*6/8=18; the
+  // difference bites at lengths not divisible by 8).
   const gateOf = (durTicks) => {
-    if (st.qTick !== null) return durTicks > st.qTick ? durTicks - st.qTick : 1;
+    if (st.onceGate !== null) return st.onceGate;
+    if (st.qTick !== null && st.qTick > 0) return durTicks > st.qTick ? durTicks - st.qTick : 1;
     return Math.floor(durTicks / 8) * Math.min(8, Math.max(0, st.q));
   };
 
   const emitNote = (midiFloat, durTicks, opts = {}) => {
     const gate = gateOf(durTicks);
-    events.push({
+    const ev = {
       type: 'note', tick: st.tick, dur: durTicks, gate,
       midi: midiFloat, tone: st.tone, vol: st.vol / st.volScale,
       vol127: st.iVolume,
-      vStep: st.volScale === 15 ? st.iVol15 : null, // v-command step (null when a direct V value is in effect); SSG/SPW use the non-FM conversion of this
+      vStep: st.iVol15, // v-command step (null when a direct V value is in effect); SSG/SPW use the non-FM conversion of this
       pan: st.pan, panLR: st.panLR ? [...st.panLR] : null,
       detune: st.detune, env: st.env ? [...st.env] : null,
       lfo: st.lfo ? { ...st.lfo } : null,
       glideFrom: opts.glideFrom ?? null,
       glideTicks: opts.glideTicks ?? null,
       glideDelayTicks: opts.glideDelayTicks ?? null,
-    });
+    };
+    // v26 per-note process state (docs/COMMAND_AUDIT.md): attached
+    // ONLY while the corresponding command state is active, so the
+    // event streams of songs that never use these commands stay
+    // byte-identical. The drivers expand them into per-tick pitch /
+    // volume writes; glide events keep priority over APL/move in
+    // the genuine sequencer's tick block, which the drivers mirror.
+    if (st.toneMove) ev.move = st.toneMove;
+    if (st.arp) ev.arp = { step: st.arp.step, offsets: [...st.arp.offsets], count: st.arpCount };
+    if (st.autoPol && st.prevMidi !== null && st.prevMidi !== midiFloat && (opts.glideFrom === null || opts.glideFrom === undefined))
+      ev.apl = { mode: st.autoPol.mode, tick: st.autoPol.tick, from: st.prevMidi };
+    if (st.envInt !== 20) ev.envInt = st.envInt;
+    if (st.spEnv) ev.spEnv = st.spEnv;
+    if (st.envOff) ev.env = null;
+    events.push(ev);
+    st.prevMidi = midiFloat;
   };
 
   let pendingTie = null; // {midi, dur, gate...} accumulated by &
@@ -585,6 +681,38 @@ function compileChannel(src, song, diag) {
       if (pct !== null) { while (s[i] === '.') i++; dur = pct; } // source getLength: dots after a % length are ignored (not dotted)
       else dur = noteDuration();
       const isRest = c === 'r';
+      // Chord (genuine mmlParse note case): after the head tone,
+      // each ':' introduces another tone with its own octave-shift
+      // run and length (max 6 tones total). Only the head sounds
+      // on the supported chips -- setChord is overridden solely by
+      // the MIDI driver and is a no-op in the base class every FM /
+      // SSG / PCM driver inherits -- and only the head's length
+      // advances the channel, so the extra tones are parsed in
+      // full and discarded. (Before v26 the ':' was skipped and
+      // the extra tones played sequentially: HYDDRA M3:5's
+      // "<a2:>c2" gained a spurious c2.)
+      if (!isRest) {
+        skipSp();
+        let extra = 0;
+        while (s[i] === ':' && extra < 5) {
+          i++; extra++;
+          skipSp();
+          while (s[i] === '>' || s[i] === '<') i++; // per-tone octave offsets; the channel octave does not move
+          skipSp();
+          if (!'abcdefg'.includes(s[i])) break;
+          i++; skipSp();
+          if (s[i] === '+' || s[i] === '#') i++; else if (s[i] === '-') i++;
+          skipSp();
+          if (s[i] === '%') { i++; readNum(false); while (s[i] === '.') i++; }
+          else noteDuration();
+          skipSp();
+        }
+      }
+      // ONCE_Q (genuine drive() TONE case): a pending %n replaces
+      // BOTH the length and the gate of the next tone (rests do not
+      // consume it). gateOf() reads st.onceGate while this note is
+      // emitted / tie-merged; it is cleared at the end of the branch.
+      if (!isRest && st.onceQ !== null) { dur = st.onceQ; st.onceGate = st.onceQ; st.onceQ = null; }
       // Genuine tests the tie '&' after a skipSpace() past the
       // length, so "c4 &c4" ties.
       skipSp();
@@ -613,6 +741,7 @@ function compileChannel(src, song, diag) {
         flushTie();
       }
       if (tied) i++; // consume '&'
+      st.onceGate = null;
       st.tick += dur;
       continue;
     }
@@ -629,8 +758,8 @@ function compileChannel(src, song, diag) {
       while (k < inner.length) {
         const cc = inner[k];
         if (cc === 'o') { k++; skipSpIn(); let n = ''; while (k < inner.length && /[0-9]/.test(inner[k])) n += inner[k++]; if (n) curOct = +n; continue; }
-        if (cc === '>') { curOct++; k++; continue; }
-        if (cc === '<') { curOct--; k++; continue; }
+        if (cc === '>') { curOct += flags.octSwap ? -1 : 1; k++; continue; }
+        if (cc === '<') { curOct += flags.octSwap ? 1 : -1; k++; continue; }
         if ('abcdefg'.includes(cc)) {
           k++; skipSpIn(); let acc = 0; // genuine getTone(): skipSpace before the accidental
           if (inner[k] === '+' || inner[k] === '#') { acc = 1; k++; } else if (inner[k] === '-') { acc = -1; k++; }
@@ -674,7 +803,11 @@ function compileChannel(src, song, diag) {
         // start note's length (glideTicks = notes[0].dur), as verified
         // against the reference recording (bass {g16b}&b16 reaches the
         // target in ~48 ticks; melody {f4>f}&f4&f8 in ~192).
-        const total = notes[0].dur;
+        let total = notes[0].dur;
+        // ONCE_Q applies to TONE_POL too (the {} group is one TONE
+        // token): length and gate are both replaced, and the slide
+        // spans the replaced length.
+        if (st.onceQ !== null) { total = st.onceQ; st.onceGate = st.onceQ; st.onceQ = null; }
         // Tie-in (X&{...}): in the original driver the tied-in note
         // is TONE_REP -- it SOUNDS at the group's start pitch for
         // its full length (gate infinite, no key-off), and the
@@ -702,50 +835,110 @@ function compileChannel(src, song, diag) {
         if (pendingTie && pendingTie.midi === notes[0].midi && pendingTie.glideFrom == null) {
           const pre = pendingTie;
           emitNote(notes[notes.length - 1].midi, pre.dur + total,
-            { glideFrom: notes[0].midi, glideTicks: notes[0].dur, glideDelayTicks: pre.dur });
+            { glideFrom: notes[0].midi, glideTicks: total, glideDelayTicks: pre.dur });
           const ev = events[events.length - 1];
           ev.tick = pre.tick;
           ev.gate = pre.dur + gateOf(total);
           pendingTie = null;
         } else {
           flushTie();
-          emitNote(notes[notes.length - 1].midi, total, { glideFrom: notes[0].midi, glideTicks: notes[0].dur });
+          emitNote(notes[notes.length - 1].midi, total, { glideFrom: notes[0].midi, glideTicks: total });
         }
         let k = i; while (s[k] === ' ' || s[k] === '\t') k++;
         if (s[k] === '&') { pendingTie = events.pop(); pendingTie.tieOut = true; i = k + 1; } // {..} &note tie (space allowed): the original parser decides TONE_POL_REP by this '&' alone, even if the tie target turns out to be a rest or another {} group; drivers read ev.tieOut (see glideSteps in drivers/ym2151.js)
+        st.onceGate = null;
         st.tick += total;
       }
       continue;
     }
 
-    if (c === 't') { i++; const n = readNum(false); if (n) events.push({ type: 'tempo', tick: st.tick, tempo: n }); continue; }
+    if (c === 't') { // tempo, decimals included (genuine parser:
+      // value x100; the fraction is read as an integer and scaled
+      // by 10 when < 10, so t120.05 means 120.50 there -- kept)
+      i++; const n = readNum(false);
+      if (n !== null) {
+        let tempo = n;
+        skipSp();
+        if (s[i] === '.') {
+          i++; const frac = readNum(false);
+          if (frac !== null) tempo = (n * 100 + (frac < 10 ? frac * 10 : frac)) / 100;
+        }
+        events.push({ type: 'tempo', tick: st.tick, tempo });
+      }
+      continue;
+    }
     if (c === 'l') { i++; const n = readNum(false); if (n) st.len = n; continue; }
     if (c === 'o') { i++; const n = readNum(false); if (n !== null) st.oct = n; continue; }
-    if (c === '>') { st.oct++; i++; continue; }
-    if (c === '<') { st.oct--; i++; continue; }
-    if (c === 'q') { i++; const n = readNum(false); if (n !== null) { st.q = n; st.qTick = null; } continue; }
-    if (c === 'Q') { i++; const n = readNum(true); if (n !== null) st.qTick = n; continue; }
+    if (c === '>') { st.oct += flags.octSwap ? -1 : 1; i++; continue; }
+    if (c === '<') { st.oct += flags.octSwap ? 1 : -1; i++; continue; }
+    if (c === 'q') { // quantize: |Q mode decides what q means
+      // (genuine parser): mode 0 -> CMD_Q (iQ, clears iQTick);
+      // mode 1 -> QTICK = n*6; mode 2 -> QTICK = n*8 (and iQ = 8).
+      i++; const n = readNum(false);
+      if (n !== null) {
+        if (flags.qMode === 1) { st.qTick = n * 6; st.q = 8; }
+        else if (flags.qMode === 2) { st.qTick = n * 8; st.q = 8; }
+        else { st.q = n; st.qTick = null; }
+      }
+      continue;
+    }
+    if (c === 'Q') { i++; const n = readNum(false); if (n !== null) { st.qTick = n; st.q = 8; } continue; }
+    if (c === '%') { i++; const n = readNum(false); if (n !== null) st.onceQ = n; continue; } // ONCE_Q: consumed by the next tone (see the note branch)
     if (c === 'v' || c === 'V') {
       const isV = c === 'V'; i++;
       skipSp(); // genuine: skipSpace() between the letter and the +/-
+      // Velocity (Vl): checked before the value in BOTH genuine
+      // volume branches; a MIDI-only command, no-op on the
+      // supported chips (and it must not fall into the 'l' branch).
+      if (s[i] === 'l') { i++; readNum(false); diag('velocity'); continue; }
       const rel = (s[i] === '+' || s[i] === '-') ? s[i] : null;
+      if (rel) i++; // genuine: the sign is consumed before the value
       const n = readNum(false);
       // Spec (mmldrv2.txt): default is V=0..127, v=0..15. The |V header
       // swaps the ranges (v=0..127, V=0..15); |v restores the default.
       // song.flags.volSwap carries the |V state. (FM VOL audit,
       // 2026-12-21: previously the flag was recorded but never applied,
       // so a |V song would have had every volume mis-scaled.)
-      const scale = (isV !== !!(song.flags && song.flags.volSwap)) ? 127 : 15;
+      const scale = (isV !== !!flags.volSwap) ? 127 : 15;
       if (n !== null) {
-        if (st.volScale !== scale) { st.vol = Math.round(st.vol / st.volScale * scale); st.volScale = scale; }
-        st.vol = rel === '+' ? st.vol + n : rel === '-' ? st.vol - n : n;
-        st.vol = Math.max(0, Math.min(scale, st.vol));
-        // Mirror the player's volume state (mmldrv.cpp drive()):
-        // a VOLUME15 (scale-15) command sets iVolume = VOL_TBL[v];
-        // a direct (scale-127) command sets iVolume = value and
-        // iVol15 = trunc(value*15/127) for later relative steps.
-        if (scale === 15) { st.iVol15 = st.vol; st.iVolume = VOL_TBL[st.iVol15]; }
-        else { st.iVolume = st.vol; st.iVol15 = Math.trunc(st.iVolume * 15 / 127); }
+        // Mirror the player's volume state (mmldrv.cpp drive()),
+        // v26-exact (docs/COMMAND_AUDIT.md):
+        if (rel) {
+          // RELATIVE_VOLUME: the 127-scale letter adjusts iVolume
+          // and clears the step (iVol15 = -1); the 15-scale letter
+          // adjusts the step, deriving it from iVolume first when
+          // no step is in effect. FM channels derive the NEAREST
+          // VOL_TBL entry and the genuine code then uses that
+          // entry's VALUE as the step (a bug -- any mid-range
+          // volume slams the step against the 15 clamp), non-FM
+          // channels derive trunc(iVolume*15/127). Both as written.
+          if (scale === 127) {
+            st.iVolume = Math.max(0, Math.min(127, st.iVolume + (rel === '+' ? n : -n)));
+            st.iVol15 = null; st.vol = st.iVolume; st.volScale = 127;
+          } else {
+            let step = st.iVol15;
+            if (step === null || step === undefined) {
+              if (chanType === 'FM') {
+                let best = 0, bd = Infinity;
+                for (let k = 0; k < 16; k++) { const d = Math.abs(st.iVolume - VOL_TBL[k]); if (d < bd) { bd = d; best = k; } }
+                step = VOL_TBL[best]; // genuine bug kept: the VALUE, not the index
+              } else step = Math.trunc(st.iVolume * 15 / 127);
+            }
+            step = Math.max(0, Math.min(15, step + (rel === '+' ? n : -n)));
+            st.iVol15 = step; st.iVolume = VOL_TBL[step]; st.vol = step; st.volScale = 15;
+          }
+        } else if (scale === 15) {
+          // VOLUME15: the RV offset (kept per channel by the
+          // genuine parser's SoundModule) is added to every
+          // absolute v value. iVolume takes the FM table value
+          // here; SSG/SPW drivers recompute theirs from vStep.
+          const step = Math.max(0, Math.min(15, n + st.relVol));
+          st.iVol15 = step; st.iVolume = VOL_TBL[step]; st.vol = step; st.volScale = 15;
+        } else {
+          // VOLUME: iVolume = value; iVol15 = -1 (null here).
+          st.iVolume = Math.max(0, Math.min(127, n));
+          st.iVol15 = null; st.vol = st.iVolume; st.volScale = 127;
+        }
       }
       continue;
     }
@@ -753,19 +946,77 @@ function compileChannel(src, song, diag) {
       i++;
       skipSp(); // genuine: skipSpace() after '@' before 'P' / the number
       if (s[i] === 'w' || s[i] === 'P') { const kind = s[i]; i++; readNum(false); diag('@' + kind); continue; }
-      const n = readNum(false); if (n !== null) st.tone = n; continue;
+      const n = readNum(false);
+      if (n !== null) {
+        st.tone = n;
+        // @n,bank: the bank is parsed by the genuine parser and
+        // handed to changeBank, which none of the supported chip
+        // drivers use; consume and ignore it.
+        skipSp();
+        if (s[i] === ',') { i++; readNum(false); }
+      }
+      continue;
     }
     if (c === 'p') {
       i++; const params = readParams();
       if (params.length >= 2) { st.panLR = [params[0], params[1]]; st.pan = 3; }
-      else if (params.length === 1) { st.pan = params[0]; st.panLR = null; }
+      else if (params.length === 1) {
+        // |P1 / |P2 (mucom88-compatible pan modes): the single
+        // value's L/R are swapped (1<->2, 3 stays center).
+        let pv = params[0];
+        if (flags.panMode >= 1) { if (pv === 1) pv = 2; else if (pv === 2) pv = 1; }
+        st.pan = pv; st.panLR = null;
+      }
       continue;
     }
     if (c === 'D') { i++; const n = readStrictSigned(); if (n !== null) st.detune = n; continue; }
     if (c === 'N') { i++; const n = readStrictSigned(); if (n !== null) st.transpose = n; continue; }
     if (c === 'E') {
       i++;
-      if (s[i] === 'S') { i++; skipParams(); diag('ES'); continue; }
+      if (s[i] === 'S') {
+        i++;
+        if (s[i] === 'P') { // ESPn: envelope interval (ENV_SPD, 1..255)
+          i++; const n = readNum(false);
+          if (n !== null) st.envInt = Math.max(1, Math.min(255, n));
+          continue;
+        }
+        // ES mode,type,param1,param2,param3,param4 (SP_ENV): the
+        // event is consumed by the YM2608 SSG driver (hardware
+        // envelope modes 1/3; mode 2 is a dedicated drum-synthesis
+        // state machine -- see docs/COMMAND_AUDIT.md). The
+        // sequencer also derives the tone-move state from ES:
+        // mode2/type0 sets iToneMove = -param3, every other ES
+        // clears it (mmldrv.cpp SP_ENV case).
+        const params = readParams();
+        const mode = params[0] ?? 0, typ = params[1] ?? 0;
+        events.push({ type: 'spEnv', tick: st.tick, mode, typ, p1: params[2] ?? 0, p2: params[3] ?? 0, p3: params[4] ?? 0, p4: params[5] ?? 0 });
+        st.toneMove = (mode === 2 && typ === 0) ? -(params[4] ?? 0) : 0;
+        st.spEnv = mode > 0 ? { mode, typ, p1: params[2] ?? 0, p2: params[3] ?? 0 } : null;
+        st.envOff = true; // SP_ENV clears bEnv in the genuine sequencer
+        if (mode === 2) diag('ES-mode2');
+        continue;
+      }
+      if (s[i] === 'G') { // EG s1,s2,s3,s4: SSG-EG (YM2608 FM channels)
+        i++; const params = readParams();
+        events.push({ type: 'ssgEg', tick: st.tick, values: [params[0] ?? 0, params[1] ?? 0, params[2] ?? 0, params[3] ?? 0] });
+        continue;
+      }
+      if (s[i] === 'X') { // EX: MIDI exclusive -- a no-op on the
+        // supported chips; consume the hex byte list so its bytes
+        // are not misread as notes/commands.
+        i++;
+        for (;;) {
+          skipSp();
+          let j = i;
+          while (j < s.length && /[0-9a-fA-Fx]/.test(s[j])) j++;
+          if (j === i) break;
+          i = j; skipSp();
+          if (s[i] === ',') { i++; continue; }
+          break;
+        }
+        diag('EX');
+        continue;
+      }
       if (s[i] === 'F') { // EFn1,n2,n3,n4: SPW reverb/echo (mmldrv2.txt; applied in spw-fx.js)
         i++; const params = readParams();
         const ef = {
@@ -794,16 +1045,41 @@ function compileChannel(src, song, diag) {
       // envelope audit, 2026-12-22); the previous text-order reading
       // (a SRC_TRUTH-era "fix" that only consulted the parser) made
       // HYDDRA's SR 4x too fast and its RR 0 (frozen) instead of 4.
-      if (params.length >= 5) st.env = [params[0], params[1], params[4], params[2], params[3]];
+      if (params.length >= 5) { st.env = [params[0], params[1], params[4], params[2], params[3]]; st.envOff = false; }
       continue;
     }
     if (c === 'L') { i++; const type = readNum(false); const params = readParams(); st.lfo = { type: type ?? 0, params }; continue; }
     if (c === 'F') { st.ended = true; i++; continue; }
-    if (c === 'J') { if (st.loopTick === null) st.loopTick = st.tick; i++; continue; }
+    if (c === 'J') { i++; continue; } // JUMP: a load-time seek counter in the genuine sequencer; a no-op during playback (it is NOT a loop point -- that is ¥). Before v26 it was misused as a loop-point fallback.
+    if (c === 'T') { // T[-]n: constant tone move per tick (MOVE),
+      // in 1/64 semitones, |n| < 256 in the genuine parser. Must
+      // not be confused with the lowercase 't' tempo command.
+      i++; const n = readStrictSigned();
+      if (n !== null) st.toneMove = Math.max(-255, Math.min(255, n));
+      continue;
+    }
+    if (c === 'C') { // CC: MIDI control change -- no-op on the
+      // supported chips; consume its two values.
+      if (s[i + 1] === 'C') { i += 2; skipParams(); diag('CC'); continue; }
+      diag('unknown:C'); i++; continue;
+    }
     if (c === 'w') { i++; const n = readNum(false); events.push({ type: 'reg', tick: st.tick, kind: 'noisePeriod', value: n ?? 0 }); continue; }
     if (c === 'P') { i++; const n = readNum(false); events.push({ type: 'reg', tick: st.tick, kind: 'ssgMixer', value: n ?? 0 }); continue; }
-    if (c === 'y') { // y<addr>,<data>
-      i++; const a = readNum(false);
+    if (c === 'y') { // y<addr>,<data> raw write, or yXX,slot,data
+      i++;
+      const YXX = { DM: 0, TL: 1, KA: 2, DR: 3, SR: 4, SL: 5, SE: 6 };
+      const two = s.slice(i, i + 2);
+      if (Object.prototype.hasOwnProperty.call(YXX, two)) {
+        i += 2;
+        skipSp();
+        if (s[i] === ',') {
+          i++; const slot = readNum(false);
+          skipSp();
+          if (s[i] === ',') { i++; const d = readNum(false); events.push({ type: 'yxx', tick: st.tick, ytype: YXX[two], slot: (slot ?? 1) - 1, value: d ?? 0 }); continue; }
+        }
+        diag('yXX'); continue;
+      }
+      const a = readNum(false);
       skipSp(); // genuine: skipSpace() before the ',' check
       if (s[i] === ',') { i++; const d = readNum(false); events.push({ type: 'reg', tick: st.tick, kind: 'raw', addr: a, value: d }); }
       else diag('yFM');
@@ -815,31 +1091,60 @@ function compileChannel(src, song, diag) {
         if (n !== null) events.push({ type: 'moduleVol', tick: st.tick, value: Math.max(0, Math.min(127, n)) });
         continue;
       }
-      i++; readNum(false); continue; // channel mask m[n]
+      // m0/m1: channel mask (MASK) -- while masked, the genuine
+      // sequencer suppresses the channel's key on/off.
+      i++; const n = readNum(false);
+      if (n !== null) events.push({ type: 'mask', tick: st.tick, value: n ? 1 : 0 });
+      continue;
     }
-    if (c === 'M') { i++; readNum(false); diag('modeChange'); continue; }
-    if (c === 'H') { i++; skipParams(); diag('H'); continue; }
-    if (c === 'S') { i++; skipParams(); diag('S-effectmode'); continue; }
-    if (c === 'A') { // A arpeggio / AC / APL
-      if (s.startsWith('APL', i)) { i += 3; skipParams(); diag('APL'); continue; }
-      if (s.startsWith('AC', i)) { i += 2; readNum(false); diag('AC'); continue; }
-      i++; skipParams(); diag('A-arpeggio'); continue;
+    if (c === 'M') { i++; readNum(false); diag('modeChange'); continue; } // SPPCM wavetable mode: a separate synthesis subsystem (docs/COMMAND_AUDIT.md)
+    if (c === 'H') { i++; skipParams(); diag('H'); continue; } // SPPCM chip-internal rate/bit registers: chip semantics are outside the supplied source (docs/COMMAND_AUDIT.md)
+    if (c === 'S') { // S n,n,n,n: sound-effect mode (SEMODE, YM2608)
+      i++; const params = readParams();
+      events.push({ type: 'seMode', tick: st.tick, params: [params[0] ?? 0, params[1] ?? 0, params[2] ?? 0, params[3] ?? 0] });
+      continue;
     }
-    if (c === 'R') { // R rhythm vol / RP
-      if (s.startsWith('RP', i)) { i += 2; readNum(false); diag('RP'); continue; }
-      i++; readNum(false); diag('R'); continue;
+    if (c === 'A') { // A arpeggio / AC count / APL auto-portamento / AP auto-pan
+      if (s.startsWith('APL', i)) {
+        i += 3; const params = readParams();
+        const mode = params[0] ?? 0;
+        st.autoPol = mode > 0 ? { mode, tick: params[1] ?? 0 } : null;
+        st.prevMidi = null; // genuine AUTO_POL resets iBefTone: the next note does not slide
+        continue;
+      }
+      if (s.startsWith('AP', i)) { i += 2; skipParams(); diag('AP'); continue; } // AUTO_PAN has no drive() case in the genuine sequencer (it disables the channel -- a genuine bug, not reproduced)
+      if (s.startsWith('AC', i)) { i += 2; const n = readNum(false); if (n !== null) st.arpCount = n; continue; }
+      i++; const params = readParams();
+      // A tick,off1,off2,... (max 6 offsets, 1/64 semitones);
+      // tick 0 (or no offsets) turns the arpeggio off.
+      if (params.length >= 2) st.arp = { step: params[0], offsets: params.slice(1, 7) };
+      else st.arp = null;
+      if (params.length >= 1 && params[0] === 0) st.arp = null;
+      continue;
     }
-    if (c === '(' || c === ')') { // (n = volume DOWN, )n = volume UP (mmlparser VOLUME_DOWN/VOLUME_UP; the sign was inverted here before -- unused by both test songs)
-      i++; const n = readNum(true) ?? 1;
+    if (c === 'R') { // RV relative volume / RP rhythm part / R rhythm volume
+      if (s.startsWith('RV', i)) {
+        i += 2; const n = readStrictSigned();
+        if (n !== null) st.relVol = Math.max(-15, Math.min(15, n));
+        continue;
+      }
+      if (s.startsWith('RP', i)) { i += 2; readNum(false); diag('RP'); continue; } // setRhythmPart only stores a value no chip reads (genuine no-op)
+      i++; const n = readNum(false);
+      if (n !== null) events.push({ type: 'rhythmVol', tick: st.tick, value: Math.max(0, Math.min(127, n)) });
+      continue;
+    }
+    if (c === '(' || c === ')') { // (n = volume DOWN, )n = volume UP
+      // (mmldrv.cpp VOLUME_DOWN/UP): with a v-step in effect the
+      // STEP moves by n; with iVol15 = -1 (after a direct V) the
+      // raw iVolume moves by n. Default n = 1.
+      i++; const n = readNum(false) ?? 1;
       const d = (c === '(' ? -n : n);
-      if (st.volScale === 15) {
-        st.iVol15 = Math.max(0, Math.min(15, st.iVol15 + d));
-        st.iVolume = VOL_TBL[st.iVol15];
-        st.vol = st.iVol15;
+      if (st.iVol15 !== null && st.iVol15 !== undefined) {
+        const step = Math.max(0, Math.min(15, st.iVol15 + d));
+        st.iVol15 = step; st.iVolume = VOL_TBL[step]; st.vol = step; st.volScale = 15;
       } else {
         st.iVolume = Math.max(0, Math.min(127, st.iVolume + d));
-        st.iVol15 = Math.trunc(st.iVolume * 15 / 127);
-        st.vol = st.iVolume;
+        st.vol = st.iVolume; st.volScale = 127;
       }
       continue;
     }
