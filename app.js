@@ -14,21 +14,21 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v23';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v23';
-import { highlightText, markSelection } from './editor-highlight.js?v=v23';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v23';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v23';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v23';
-import * as playerRemoteModule from './player-remote.js?v=v23';
-import { APP_VERSION } from './version.js?v=v23';
-import { mixGainsFor } from './mix-gains.js?v=v23';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v23';
-import { encodeSjis } from './sjis-encode.js?v=v23';
-import { createStoreZip } from './zip-store.js?v=v23';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v23';
-import * as wavExportModule from './wav-export.js?v=v23';
-import * as videoExportModule from './video-export.js?v=v23';
+import { tickToSec } from './compiler.js?v=v24';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v24';
+import { highlightText, markSelection } from './editor-highlight.js?v=v24';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v24';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v24';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v24';
+import * as playerRemoteModule from './player-remote.js?v=v24';
+import { APP_VERSION } from './version.js?v=v24';
+import { mixGainsFor } from './mix-gains.js?v=v24';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v24';
+import { encodeSjis } from './sjis-encode.js?v=v24';
+import { createStoreZip } from './zip-store.js?v=v24';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v24';
+import * as wavExportModule from './wav-export.js?v=v24';
+import * as videoExportModule from './video-export.js?v=v24';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -1642,7 +1642,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v23');
+  await ctx.audioWorklet.addModule('worklet.js?v=v24');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1703,11 +1703,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v23')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v24')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v23')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v24')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -1873,13 +1873,62 @@ function drawPreviewFrame() {
       view.loopText = `LOOP x${expState.loops}`;
     }
   }
-  if (expState.style === 'wave') view.wave = analyserWave();
+  if (expState.style === 'unified') {
+    const pu = current ? buildPreviewUnified(sec) : null;
+    if (pu) {
+      view.unified = pu.unified;
+      view.progress = pu.progress;
+      view.loopFrom = pu.loopFrom;
+    } else view.bands = analyserBands();
+  }
+  else if (expState.style === 'wave') view.wave = analyserWave();
   else if (expState.style === 'grid') {
     view.channels = current && typeof videoExportModule.channelStatesAt === 'function'
       ? videoExportModule.channelStatesAt(monitorTimeline, secToTick(current.song, Math.min(sec, total)))
       : [];
   } else view.bands = analyserBands();
   videoExportModule.drawVideoFrame(g, W, H, view);
+}
+// Live preview data for the unified style (v24): the same roll
+// expansion the export performs, built from the panel's loop
+// settings, with the playhead mapped onto the export timeline
+// (past the export length it keeps cycling the loop body, like
+// playback itself). Bands/scope come from the live analyser;
+// the note/keyboard/monitor layers follow the compiled song.
+function buildPreviewUnified(sec) {
+  if (!current || typeof videoExportModule.buildRollNotes !== 'function') return null;
+  const b = songLoopBudget(expState.loops, expState.fade);
+  if (!b) return null;
+  const roll = videoExportModule.buildRollNotes(monitorTimeline, current.song, b);
+  const totalU = roll.totalSec > 0 ? roll.totalSec
+    : tickToSec(current.song, current.built.totalTicks);
+  let tSec = Math.min(Math.max(0, sec), totalU);
+  if (b.hasLoop && sec > totalU) {
+    const ls = tickToSec(current.song, b.loopStartTick);
+    tSec = ls + ((sec - ls) % b.spanSec);
+  }
+  const tick = typeof videoExportModule.displayTickAt === 'function'
+    ? videoExportModule.displayTickAt(current.song, b, tSec) : 0;
+  const [w] = EXP_RES[expState.res] || EXP_RES.fhd;
+  return {
+    unified: {
+      roll, tSec,
+      states: videoExportModule.channelStatesAt(monitorTimeline, tick),
+      moduleMuted: Object.fromEntries(
+        current.built.modules.map(m => [m.module, effectiveGainLin(m.module) === 0])),
+      bands: analyserBands(),
+      scope: analyserWave(),
+      bpm: typeof videoExportModule.tempoAtTick === 'function'
+        ? videoExportModule.tempoAtTick(current.song, tick) : null,
+      moduleText: typeof videoExportModule.videoModuleText === 'function'
+        ? videoExportModule.videoModuleText(current.built) : '',
+      metaText: typeof videoExportModule.videoMetaText === 'function'
+        ? videoExportModule.videoMetaText(w, expState.fps) : '',
+    },
+    progress: totalU > 0 ? tSec / totalU : 0,
+    loopFrom: b.hasLoop && totalU > 0
+      ? tickToSec(current.song, b.loopStartTick) / totalU : null,
+  };
 }
 function drawIdleVisuals() {
   drawSpectrumCanvas(null);
@@ -1976,11 +2025,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v23')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v24')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v23')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v24')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }
@@ -2076,7 +2125,7 @@ wire('exportWav', 'click', () => { exportWavFile(); });
 // both exports read them, so the two files always agree on
 // length. Defaults (2 loops, fade on) are exactly the v18 WAV
 // form the user confirmed.
-const expState = { tab: 'video', res: 'fhd', style: 'spectrum', fps: 60, loops: 2, fade: true };
+const expState = { tab: 'video', res: 'fhd', style: 'unified', fps: 60, loops: 2, fade: true };
 const EXP_RES = { fhd: [1920, 1080, 'FullHD'], hd: [1280, 720, 'HD'] };
 function fmtMB(bytes) { return '約 ' + Math.max(1, Math.round(bytes / 1e6)) + ' MB'; }
 function updateExportSpecs() {
@@ -2223,6 +2272,7 @@ async function exportVideoFile() {
       options: {
         width: w, height: h, fps: expState.fps, style: expState.style,
         loopCount: expState.loops, fadeOn: expState.fade,
+        moduleMuted: Object.fromEntries(current.built.modules.map(m => [m.module, effectiveGainLin(m.module) === 0])),
         title: current.song.title || current.name, fileName: current.name,
       },
       onProgress: (r) => {

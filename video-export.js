@@ -34,14 +34,30 @@
 // encoder configs are preflighted with isConfigSupported, and
 // exportSongToMp4 refuses to hand back a file whose audio track
 // is empty or grossly shorter than the video (assertExportComplete).
+//
+// v24 (2026-12-25): the "unified" style — the all-in design the
+// user approved from the style-proposal Space — becomes the
+// default video style. One 16:9 frame integrates a falling-note
+// piano roll with a glowing keyboard (left/centre, the lead),
+// a phosphor-green oscilloscope and a per-channel LED monitor
+// (right column, the accents), a neon spectrum band across the
+// bottom (the base) and the loop-aware progress bar + song info.
+// Note occurrences are expanded onto the EXPORT timeline by
+// buildRollNotes using the same loop budget as the audio, so
+// the second and later loop passes show their notes exactly
+// when they sound. Muted / solo-excluded modules (options.
+// moduleMuted, from the mixer's effective gains) draw greyed in
+// the roll and the monitor, matching what the soundtrack does.
+// The MP4 muxer, the audio path, the loop rule and the
+// completion guard are untouched by this style.
 
-import { APP_VERSION } from './version.js?v=v23';
+import { APP_VERSION } from './version.js?v=v24';
 import {
   EXPORT_SAMPLE_RATE, loadEngineClass, renderSongToPcm,
   applyFadeOut, audibleFrames, loopBudget,
-} from './wav-export.js?v=v23';
-import { Mp4Muxer } from './mp4-muxer.js?v=v23';
-import { tickToSec } from './compiler.js?v=v23';
+} from './wav-export.js?v=v24';
+import { Mp4Muxer } from './mp4-muxer.js?v=v24';
+import { tickToSec } from './compiler.js?v=v24';
 
 // Generation marker (same pattern as wav-export, v19): app.js
 // compares this against its own APP_VERSION before every video
@@ -50,8 +66,10 @@ import { tickToSec } from './compiler.js?v=v23';
 // producing a plausible-looking wrong file.
 export const VIDEO_EXPORT_MODULE_VERSION = APP_VERSION;
 
-export const VIDEO_STYLES = ['spectrum', 'wave', 'grid'];
-export const VIDEO_STYLE_LABELS = { spectrum: 'SPECTRUM', wave: 'WAVEFORM', grid: 'CH GRID' };
+export const VIDEO_STYLES = ['unified', 'spectrum', 'wave', 'grid'];
+export const VIDEO_STYLE_LABELS = {
+  unified: '統合デザイン', spectrum: 'SPECTRUM', wave: 'WAVEFORM', grid: 'CH GRID',
+};
 
 export function webCodecsAvailable() {
   return typeof VideoEncoder !== 'undefined'
@@ -263,13 +281,32 @@ export function computeWaveform(left, right, startFrame, frameCount, columns = 2
 // Built from the compiler's per-channel note events, restricted
 // to the channels that actually produce ops (built.channelOps),
 // in playback order. A note sounds over [tick, tick+gate).
+// v24: notes also carry their pitch (midi, float — glides keep
+// the compiled note's pitch), and every channel gets the
+// unified style's fixed colour family for its module kind
+// (FM = cyan/magenta family, PCM = orange family, per the
+// approved mock) plus a display label (FM 1.., PCM 1..).
+const CH_COLORS = {
+  fm: ['#22d3ee', '#f471b5', '#4ade80', '#a78bfa', '#38bdf8', '#fb7185', '#2dd4bf', '#e879f9'],
+  pcm: ['#fbbf24', '#fb923c', '#facc15', '#f97316', '#fdba74', '#fde68a'],
+  other: ['#94a3b8', '#a5b4fc', '#cbd5e1', '#7dd3fc'],
+};
+const MUTED_COLOR = '#64748b';
+export function channelKindOf(chip) {
+  if (chip === 'SPW' || chip === 'SPPCM') return 'pcm';
+  if (chip === 'YM2151' || chip === 'YM2608') return 'fm';
+  return 'other';
+}
 export function buildChannelTimeline(song, built) {
   const meta = new Map(song.channels.map(c => [`${c.module}:${c.ch}`, c]));
   const out = [];
+  const kindCount = { fm: 0, pcm: 0, other: 0 };
   for (const co of built.channelOps || []) {
     const ch = meta.get(`${co.module}:${co.ch}`);
     if (!ch) continue;
     const chip = (song.modules && song.modules[co.module]) || ch.chip || '';
+    const kind = channelKindOf(chip);
+    const ki = kindCount[kind]++;
     const notes = [];
     for (const e of ch.events) {
       if (e.type !== 'note') continue;
@@ -277,15 +314,152 @@ export function buildChannelTimeline(song, built) {
         start: e.tick,
         end: e.tick + Math.max(1, e.gate || e.dur || 0),
         vol: e.vol127 != null ? e.vol127 / 127 : (e.vol != null ? e.vol : 0.8),
+        midi: e.midi != null ? e.midi : null,
       });
     }
     out.push({
       module: co.module, ch: co.ch, chip,
-      pcm: chip === 'SPW' || chip === 'SPPCM',
+      pcm: kind === 'pcm',
+      kind,
+      color: CH_COLORS[kind][ki % CH_COLORS[kind].length],
+      label: kind === 'fm' ? `FM ${ki + 1}` : kind === 'pcm' ? `PCM ${ki + 1}` : (chip || 'CH'),
+      totalTicks: ch.totalTicks || 0,
       notes,
     });
   }
   return out;
+}
+
+// The tempo (BPM) in effect at a tick, from the song's tempo
+// map ([tick, bpm] pairs, ascending). Null when the song has no
+// tempo map. Used for the unified style's header readout.
+export function tempoAtTick(song, tick) {
+  const tm = song && song.tempoMap;
+  if (!tm || !tm.length) return null;
+  let bpm = tm[0][1];
+  for (const [t, tp] of tm) {
+    if (t <= tick) bpm = tp; else break;
+  }
+  return bpm;
+}
+
+// Whether a module is silent under the mixer's mute/solo state.
+// moduleMuted may be a plain object keyed by module number, a
+// Map, a Set of module numbers, or null (nothing muted).
+export function isModuleMuted(moduleMuted, mod) {
+  if (!moduleMuted) return false;
+  if (moduleMuted instanceof Set) return moduleMuted.has(mod);
+  if (moduleMuted instanceof Map) return !!moduleMuted.get(mod);
+  return !!moduleMuted[mod];
+}
+
+// ---------- unified style: note occurrences on the export timeline ----------
+// Expands the per-channel tick-space notes onto the EXPORT
+// timeline (in seconds): the first pass, then the loop body
+// repeated for every additional pass the budget renders. The
+// mapping is the same global-loop model displayTickAt uses for
+// the playhead (loop body = [earliest loop point, song end],
+// span = budget.spanSec), so a note's occurrence starts exactly
+// when the playhead model says that tick sounds in that pass —
+// loop pass 2, 3, ... show their notes in step with the audio,
+// whose length comes from the very same budget (loopBudget).
+// Returns { channels: [{...timelineEntry, occ, maxDur}],
+//           minMidi, maxMidi, totalSec, passes } with each
+// channel's occ sorted by start second. maxDur is the channel's
+// longest note (seconds) so the frame drawer can binary-search
+// the visible window instead of scanning every note per frame.
+export function buildRollNotes(timeline, song, budget) {
+  const sec = (t) => tickToSec(song, t);
+  const hasLoop = !!(budget && budget.hasLoop && budget.spanSec > 0);
+  const passes = hasLoop
+    ? Math.max(1, Math.round((budget.totalSec - budget.songSec) / budget.spanSec) + 1)
+    : 1;
+  const loopStart = hasLoop ? budget.loopStartTick : Infinity;
+  let lo = Infinity, hi = -Infinity;
+  const channels = timeline.map(ch => {
+    const occ = [];
+    let maxDur = 0;
+    for (const n of ch.notes) {
+      if (n.midi == null) continue;
+      const s0 = sec(n.start), e0 = sec(n.end);
+      const m = Math.round(n.midi);
+      if (m < lo) lo = m;
+      if (m > hi) hi = m;
+      if (e0 - s0 > maxDur) maxDur = e0 - s0;
+      occ.push({ start: s0, end: e0, midi: n.midi, vol: n.vol });
+      if (hasLoop && n.start >= loopStart) {
+        for (let k = 1; k < passes; k++)
+          occ.push({ start: s0 + k * budget.spanSec, end: e0 + k * budget.spanSec, midi: n.midi, vol: n.vol });
+      }
+    }
+    occ.sort((a, b) => a.start - b.start);
+    return { ...ch, occ, maxDur };
+  });
+  // Pitch range: pad the used range out to whole octaves, keep
+  // at least two octaves, at most the 88-key span.
+  let minMidi = 36, maxMidi = 59;
+  if (lo !== Infinity) {
+    minMidi = Math.max(0, Math.floor((lo - 5) / 12) * 12);
+    maxMidi = Math.min(127, Math.ceil((hi + 6) / 12) * 12 - 1);
+    if (maxMidi - minMidi < 23) {
+      const mid = (minMidi + maxMidi) / 2;
+      minMidi = Math.max(0, Math.floor(mid / 12) * 12 - 12);
+      maxMidi = Math.min(127, minMidi + 35);
+      if (maxMidi - minMidi < 23) minMidi = Math.max(0, maxMidi - 35);
+    }
+    if (maxMidi - minMidi > 87) maxMidi = minMidi + 87;
+  }
+  let totalSec = budget ? (hasLoop ? budget.totalSec : budget.songSec) : 0;
+  if (!totalSec) {
+    for (const ch of channels) for (const n of ch.occ) if (n.end > totalSec) totalSec = n.end;
+  }
+  return { channels, minMidi, maxMidi, totalSec, passes };
+}
+
+// Rows for the unified style's CH monitor: one row per channel
+// while the count stays readable (<= 20), otherwise one row per
+// module at the loudest member's level. `states` is the
+// channelStatesAt result parallel to roll.channels.
+export const UNIFIED_MONITOR_MAX_CHANNEL_ROWS = 20;
+export function unifiedMonitorRows(roll, states, moduleMuted) {
+  const chans = (roll && roll.channels) || [];
+  const lvl = (i) => {
+    const s = states && states[i];
+    return s && s.on ? 0.45 + 0.55 * Math.max(0, Math.min(1, s.level || 0)) : 0;
+  };
+  if (chans.length <= UNIFIED_MONITOR_MAX_CHANNEL_ROWS) {
+    return chans.map((ch, i) => ({
+      label: ch.label, level: lvl(i), color: ch.color,
+      muted: isModuleMuted(moduleMuted, ch.module),
+    }));
+  }
+  const byMod = new Map();
+  chans.forEach((ch, i) => {
+    if (!byMod.has(ch.module)) {
+      byMod.set(ch.module, {
+        label: `M${ch.module} ${ch.chip}`, level: 0, color: ch.color,
+        muted: isModuleMuted(moduleMuted, ch.module),
+      });
+    }
+    const r = byMod.get(ch.module);
+    if (lvl(i) > r.level) r.level = lvl(i);
+  });
+  return [...byMod.values()];
+}
+
+// Header sub-line for the unified style ("MMLDRV ・ FM + PCM"),
+// from the kinds of modules the song actually uses.
+export function videoModuleText(built) {
+  const chips = new Set(((built && built.modules) || []).map(m => m.chip));
+  const parts = [];
+  if (chips.has('YM2151') || chips.has('YM2608')) parts.push('FM');
+  if (chips.has('SPW') || chips.has('SPPCM')) parts.push('PCM');
+  return 'MMLDRV' + (parts.length ? ' ・ ' + parts.join(' + ') : '');
+}
+
+// Bottom-right meta line of the unified style's progress row.
+export function videoMetaText(width, fps) {
+  return `${width >= 1920 ? 'FullHD' : 'HD'} ・ ${fps}fps ・ H.264 + AAC`;
 }
 
 // State of every channel at a tick: on (a note's gate covers the
@@ -303,10 +477,287 @@ export function channelStatesAt(timeline, tick, hotTicks = 96) {
   });
 }
 
+// ---------- unified style frame drawing (v24) ----------
+// The approved all-in design, drawn in the mock's 960x540
+// reference coordinates and scaled to the frame (both export
+// resolutions and the panel preview are 16:9). No shadowBlur
+// anywhere — glow is faked with layered alpha fills so a
+// FullHD/60fps encode stays fast. view.unified carries:
+//   { roll (buildRollNotes result), tSec (export-timeline
+//     seconds), states (channelStatesAt at the display tick),
+//     moduleMuted, bands (64), scope ({min,max} columns),
+//     bpm (number|null), moduleText, metaText }
+const ROLL_WIN_SEC = 4; // seconds of notes visible above the keys
+function rrPath(g, x, y, w, h, r) {
+  const rad = Math.max(0, Math.min(r, w / 2, h / 2));
+  g.beginPath();
+  g.moveTo(x + rad, y);
+  g.arcTo(x + w, y, x + w, y + h, rad);
+  g.arcTo(x + w, y + h, x, y + h, rad);
+  g.arcTo(x, y + h, x, y, rad);
+  g.arcTo(x, y, x + w, y, rad);
+  g.closePath();
+}
+function panelPath(g, X, Y, x, y, w, h, fill, stroke) {
+  g.fillStyle = fill;
+  rrPath(g, X(x), Y(y), X(w), Y(h), X(8));
+  g.fill();
+  if (stroke) {
+    g.strokeStyle = stroke;
+    g.lineWidth = 1;
+    rrPath(g, X(x), Y(y), X(w), Y(h), X(8));
+    g.stroke();
+  }
+}
+function drawUnifiedRoll(g, X, Y, sy, u) {
+  const x = X(24), y = Y(64), w = X(636), h = Y(336), kbH = Y(30);
+  const hitY = y + h - kbH;
+  panelPath(g, X, Y, 24, 64, 636, 336, 'rgba(13,18,30,0.9)', 'rgba(94,120,160,0.35)');
+  const roll = u.roll;
+  const lo = roll.minMidi, hi = roll.maxMidi;
+  const span = Math.max(1, hi - lo);
+  const midiX = (m) => x + ((m - lo) / span) * w;
+  const semiW = w / span;
+  // octave guide lines (every C in range)
+  g.strokeStyle = 'rgba(120,150,190,0.10)';
+  g.lineWidth = 1;
+  for (let m = Math.ceil(lo / 12) * 12; m <= hi; m += 12) {
+    const gx = midiX(m);
+    g.beginPath(); g.moveTo(gx, y + Y(6)); g.lineTo(gx, hitY); g.stroke();
+  }
+  // falling notes (visible window only, via per-channel maxDur)
+  const t = u.tSec, win = ROLL_WIN_SEC;
+  const litWhite = [], litBlack = [];
+  const BLACK = new Set([1, 3, 6, 8, 10]);
+  g.save();
+  g.beginPath(); g.rect(x, y, w, h - kbH); g.clip();
+  for (const ch of roll.channels) {
+    const muted = isModuleMuted(u.moduleMuted, ch.module);
+    const col = muted ? MUTED_COLOR : ch.color;
+    let a = 0, b = ch.occ.length;
+    const from = t - ch.maxDur - 0.001;
+    while (a < b) {
+      const mid = (a + b) >> 1;
+      if (ch.occ[mid].start < from) a = mid + 1; else b = mid;
+    }
+    for (let i = a; i < ch.occ.length; i++) {
+      const n = ch.occ[i];
+      if (n.start > t + win) break;
+      if (n.end <= t) continue;
+      const untilStart = n.start - t;
+      const dur = n.end - n.start;
+      const topY = hitY - ((untilStart + dur) / win) * (hitY - y);
+      const botY = hitY - (untilStart / win) * (hitY - y);
+      const nw = Math.max(X(7), semiW - X(2));
+      const nx = midiX(n.midi) - nw / 2;
+      const nh = Math.max(Y(4), botY - topY);
+      const sounding = untilStart <= 0;
+      g.fillStyle = col;
+      if (muted) {
+        g.globalAlpha = 0.4;
+        rrPath(g, nx, topY, nw, nh, X(3)); g.fill();
+      } else if (sounding) {
+        g.globalAlpha = 0.35;
+        rrPath(g, nx - X(3), topY - Y(3), nw + X(6), nh + Y(6), X(5)); g.fill();
+        g.globalAlpha = 1;
+        rrPath(g, nx, topY, nw, nh, X(3)); g.fill();
+        const pc = ((Math.round(n.midi) % 12) + 12) % 12;
+        (BLACK.has(pc) ? litBlack : litWhite).push({ midi: n.midi, color: col });
+      } else {
+        g.globalAlpha = 0.82;
+        rrPath(g, nx, topY, nw, nh, X(3)); g.fill();
+      }
+      g.globalAlpha = 1;
+    }
+  }
+  g.restore();
+  // hit line
+  g.fillStyle = 'rgba(160,220,255,0.5)';
+  g.fillRect(x, hitY - 1, w, Math.max(1, Y(2)));
+  // keyboard: white base, lit whites, black keys, lit blacks
+  const kbY = hitY + 1, kbH2 = kbH - 1;
+  g.fillStyle = '#dfe6ee';
+  g.fillRect(x, kbY, w, kbH2);
+  for (const k of litWhite)
+    { g.globalAlpha = 0.85; g.fillStyle = k.color; g.fillRect(midiX(k.midi) - semiW / 2, kbY, semiW, kbH2); }
+  g.globalAlpha = 1;
+  for (let m = lo; m <= hi; m++) {
+    if (!BLACK.has(((m % 12) + 12) % 12)) continue;
+    g.fillStyle = 'rgba(10,14,22,0.88)';
+    const bw = semiW * 0.62;
+    g.fillRect(midiX(m) - bw / 2, kbY, bw, kbH2 * 0.58);
+  }
+  for (const k of litBlack) {
+    const bw = semiW * 0.62;
+    g.globalAlpha = 0.9; g.fillStyle = k.color;
+    g.fillRect(midiX(k.midi) - bw / 2, kbY, bw, kbH2 * 0.58);
+  }
+  g.globalAlpha = 1;
+  g.fillStyle = '#5b6b82';
+  g.font = `600 ${Math.max(1, Math.round(10 * sy))}px ui-monospace, monospace`;
+  g.fillText('PIANO ROLL', x + X(8), y + Y(16));
+}
+function drawUnifiedScope(g, X, Y, sy, u) {
+  const x = X(676), y = Y(64), w = X(260), h = Y(150);
+  panelPath(g, X, Y, 676, 64, 260, 150, 'rgba(8,16,12,0.95)', 'rgba(74,222,128,0.4)');
+  g.strokeStyle = 'rgba(74,222,128,0.14)';
+  g.lineWidth = 1;
+  for (let i = 1; i < 6; i++) {
+    const gx = x + w * i / 6;
+    g.beginPath(); g.moveTo(gx, y + Y(22)); g.lineTo(gx, y + h - Y(8)); g.stroke();
+  }
+  for (let i = 1; i < 4; i++) {
+    const gy = y + Y(22) + (h - Y(30)) * i / 4;
+    g.beginPath(); g.moveTo(x + X(8), gy); g.lineTo(x + w - X(8), gy); g.stroke();
+  }
+  g.fillStyle = '#4ade80';
+  g.font = `600 ${Math.max(1, Math.round(10 * sy))}px ui-monospace, monospace`;
+  g.fillText('OSCILLOSCOPE', x + X(10), y + Y(15));
+  g.textAlign = 'right';
+  g.fillText('CH-A 2.0V/div', x + w - X(10), y + Y(15));
+  g.textAlign = 'left';
+  const sc = u.scope;
+  const midY = y + Y(22) + (h - Y(30)) / 2, amp = (h - Y(40)) / 2;
+  const x0 = x + X(8), x1 = x + w - X(8);
+  const plot = (width, alpha) => {
+    g.beginPath();
+    const C = sc ? sc.min.length : 0;
+    if (!C) { g.moveTo(x0, midY); g.lineTo(x1, midY); }
+    for (let i = 0; i < C; i++) {
+      const cx = x0 + (x1 - x0) * (C === 1 ? 0 : i / (C - 1));
+      const v = Math.max(-1, Math.min(1, (sc.min[i] + sc.max[i]) / 2));
+      const py = midY - v * amp;
+      if (i === 0) g.moveTo(cx, py); else g.lineTo(cx, py);
+    }
+    g.strokeStyle = `rgba(74,222,128,${alpha})`;
+    g.lineWidth = width;
+    g.stroke();
+  };
+  plot(Math.max(2, Y(5)), 0.22);
+  plot(Math.max(1, Y(2)), 1);
+}
+function drawUnifiedMonitor(g, X, Y, sy, u) {
+  const x = X(676), y = Y(228), w = X(260), h = Y(172);
+  panelPath(g, X, Y, 676, 228, 260, 172, 'rgba(13,18,30,0.9)', 'rgba(94,120,160,0.35)');
+  g.fillStyle = '#5b6b82';
+  g.font = `600 ${Math.max(1, Math.round(10 * sy))}px ui-monospace, monospace`;
+  g.fillText('CH MONITOR', x + X(10), y + Y(16));
+  const rows = unifiedMonitorRows(u.roll, u.states, u.moduleMuted);
+  if (!rows.length) return;
+  const rowH = (h - Y(28)) / rows.length;
+  const fontRef = Math.min(11, Math.max(6, (172 - 28) / rows.length * 0.72));
+  rows.forEach((r, i) => {
+    const ry = y + Y(24) + i * rowH;
+    g.fillStyle = r.muted ? '#556072' : (r.level > 0.03 ? '#e8f6ff' : '#67748c');
+    g.font = `500 ${Math.max(1, Math.round(fontRef * sy))}px ui-monospace, monospace`;
+    g.fillText(r.label, x + X(10), ry + Y(fontRef + 1));
+    const bx = x + X(62), bw = w - X(74), segs = 14;
+    for (let sg = 0; sg < segs; sg++) {
+      const on = r.level * segs > sg;
+      g.fillStyle = !on ? 'rgba(120,140,170,0.15)'
+        : r.muted ? '#475569'
+        : (sg > 11 ? '#f87171' : sg > 8 ? '#fbbf24' : '#34e0a1');
+      g.fillRect(bx + sg * (bw / segs) + 1, ry + Y(2), bw / segs - 2, Math.max(1, rowH - Y(6)));
+    }
+  });
+}
+function drawUnifiedSpectrum(g, X, Y, sy, u) {
+  const x = X(24), w = X(912), base = Y(500);
+  g.fillStyle = '#5b6b82';
+  g.font = `600 ${Math.max(1, Math.round(10 * sy))}px ui-monospace, monospace`;
+  g.fillText('SPECTRUM', x + X(2), Y(418));
+  const bands = u.bands || new Float32Array(64);
+  const grad = g.createLinearGradient(0, base - Y(74), 0, base);
+  grad.addColorStop(0, '#f471b5');
+  grad.addColorStop(0.55, '#818cf8');
+  grad.addColorStop(1, '#22d3ee');
+  g.fillStyle = grad;
+  const n = bands.length, bw = w / n;
+  for (let b = 0; b < n; b++) {
+    const bh = Y(6) + Math.max(0, Math.min(1, bands[b])) * Y(68);
+    g.globalAlpha = 0.28;
+    g.fillRect(x + b * bw + 1, base - bh - Y(3), bw - 2, bh + Y(6));
+    g.globalAlpha = 1;
+    g.fillRect(x + b * bw + 1, base - bh, bw - 2, bh);
+    g.globalAlpha = 0.13;
+    g.fillRect(x + b * bw + 1, base + Y(3), bw - 2, bh * 0.32);
+    g.globalAlpha = 1;
+  }
+  g.fillStyle = 'rgba(160,220,255,0.4)';
+  g.fillRect(x, base, w, 1);
+}
+function drawUnifiedProgress(g, X, Y, sy, view, u) {
+  const x = X(24), y = Y(522), w = X(912), h = Math.max(2, Y(6));
+  g.fillStyle = 'rgba(120,140,170,0.25)';
+  rrPath(g, x, y, w, h, h / 2); g.fill();
+  g.font = `600 ${Math.max(1, Math.round(10 * sy))}px ui-monospace, monospace`;
+  if (view.loopFrom != null) {
+    const lx = x + w * Math.max(0, Math.min(1, view.loopFrom));
+    g.fillStyle = 'rgba(52,224,161,0.35)';
+    g.fillRect(lx, y, x + w - lx, h);
+    g.fillStyle = '#34e0a1';
+    g.fillText('LOOP', lx + X(4), y - Y(5));
+  }
+  g.fillStyle = '#22d3ee';
+  const pw = Math.min(w, Math.max(X(6), w * Math.max(0, Math.min(1, view.progress || 0))));
+  rrPath(g, x, y, pw, h, h / 2); g.fill();
+  if (u.metaText) {
+    g.fillStyle = '#8fa3bf';
+    g.font = `500 ${Math.max(1, Math.round(10 * sy))}px ui-monospace, monospace`;
+    g.textAlign = 'right';
+    g.fillText(u.metaText, X(936), y - Y(5));
+    g.textAlign = 'left';
+  }
+}
+export function drawUnifiedFrame(g, W, H, view) {
+  const u = view.unified;
+  const sx = W / 960, sy = H / 540;
+  const X = (v) => v * sx, Y = (v) => v * sy;
+  const bg = g.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#070a12');
+  bg.addColorStop(0.6, '#05070c');
+  bg.addColorStop(1, '#04060a');
+  g.fillStyle = bg;
+  g.fillRect(0, 0, W, H);
+  g.fillStyle = 'rgba(255,255,255,0.012)';
+  for (let x = 0; x < W; x += Math.max(1, X(4))) g.fillRect(x, 0, 1, H);
+  // header: title + module line (left), BPM + time (right)
+  g.textAlign = 'left';
+  g.textBaseline = 'alphabetic';
+  g.fillStyle = '#e8f6ff';
+  g.font = `700 ${Math.round(21 * sy)}px system-ui, sans-serif`;
+  g.fillText(view.title || '', X(24), Y(40));
+  g.fillStyle = '#7dd3fc';
+  g.font = `500 ${Math.max(1, Math.round(12 * sy))}px ui-monospace, monospace`;
+  g.fillText(u.moduleText || '', X(25), Y(58));
+  g.textAlign = 'right';
+  if (u.bpm != null) {
+    g.fillStyle = '#8fa3bf';
+    g.font = `500 ${Math.max(1, Math.round(12 * sy))}px ui-monospace, monospace`;
+    g.fillText(`BPM ${Math.round(u.bpm)}`, W - X(24), Y(34));
+  }
+  g.fillStyle = '#e8f6ff';
+  g.font = `600 ${Math.max(1, Math.round(15 * sy))}px ui-monospace, monospace`;
+  g.fillText(view.timeText || '', W - X(24), Y(56));
+  g.textAlign = 'left';
+  drawUnifiedRoll(g, X, Y, sy, u);
+  drawUnifiedScope(g, X, Y, sy, u);
+  drawUnifiedMonitor(g, X, Y, sy, u);
+  drawUnifiedSpectrum(g, X, Y, sy, u);
+  drawUnifiedProgress(g, X, Y, sy, view, u);
+}
+
 // ---------- frame drawing (Canvas2D-like context) ----------
 // view: { style, title, fileName, timeText, loopText, progress,
 //         loopFrom (0..1|null), bands, wave, channels }
+// The 'unified' style (v24) needs view.unified (see above) and
+// dispatches to drawUnifiedFrame; without it, it falls back to
+// the spectrum layout below.
 export function drawVideoFrame(g, W, H, view) {
+  if (view.style === 'unified' && view.unified) {
+    drawUnifiedFrame(g, W, H, view);
+    return;
+  }
   const pad = W * 0.045;
   const bg = g.createLinearGradient(0, 0, 0, H);
   bg.addColorStop(0, '#070a0f');
@@ -452,6 +903,12 @@ export async function exportSongToMp4({
   });
   if (shouldCancel && shouldCancel()) return { cancelled: true };
   const timeline = buildChannelTimeline(song, built);
+  // Unified style (v24): expand the notes onto the export
+  // timeline ONCE (same budget as the audio, so loop passes
+  // line up), plus the header/meta texts. Other styles skip it.
+  const roll = style === 'unified' ? buildRollNotes(timeline, song, pcm.budget) : null;
+  const moduleText = videoModuleText(built);
+  const metaText = videoMetaText(width, fps);
   const totalFrames = Math.max(1, Math.ceil(pcm.seconds * fps));
   const frameDurUs = (i) => Math.round((i + 1) * 1e6 / fps) - Math.round(i * 1e6 / fps);
   const loopFrom = pcm.budget.hasLoop
@@ -591,7 +1048,22 @@ export async function exportSongToMp4({
         progress: pcm.seconds > 0 ? tSec / pcm.seconds : 0,
         loopFrom,
       };
-      if (style === 'wave') {
+      if (style === 'unified') {
+        const tick = displayTickAt(song, pcm.budget, tSec);
+        view.unified = {
+          roll, tSec,
+          states: channelStatesAt(timeline, tick),
+          moduleMuted: options.moduleMuted || null,
+          bands: computeBands(pcm.left, pcm.right, center, sr),
+          // Oscilloscope: a 50 ms window of the rendered PCM
+          // centred on the frame (the mock draws it from the
+          // real waveform, so the picture follows the song).
+          scope: computeWaveform(pcm.left, pcm.right,
+            Math.max(0, center - Math.round(sr / 40)), Math.round(sr / 20), 122),
+          bpm: tempoAtTick(song, tick),
+          moduleText, metaText,
+        };
+      } else if (style === 'wave') {
         view.wave = computeWaveform(pcm.left, pcm.right, Math.floor(tSec * sr), Math.ceil(sr / fps), 256);
       } else if (style === 'grid') {
         view.channels = channelStatesAt(timeline, displayTickAt(song, pcm.budget, tSec));
