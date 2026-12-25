@@ -22,7 +22,7 @@
 // The returned multiplier is envVol/127: the driver's output is
 // pan * trunc(127 * envVol * chanVol / 127^2) * Master / 127^2,
 // which is exactly envVol/127 times the no-envelope output.
-import { ENV_PARAM32, ENV_PARAM15 } from './fm-core.js?v=v22';
+import { ENV_PARAM32, ENV_PARAM15 } from './fm-core.js?v=v23';
 
 export function createPcmEnv(env) {
   return {

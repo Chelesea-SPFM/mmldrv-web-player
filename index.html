@@ -83,8 +83,8 @@ input[type=range]{accent-color:var(--c-accent-dim)}
 #barTick{margin-left:auto;color:var(--c-dim);font-size:11.5px}
 /* ---- transport ---- */
 .transport{margin-top:10px}
-#play{width:60px;height:60px;border-radius:50%;border:0;padding:0;margin:0 6px 0 0;background:linear-gradient(135deg,#3ff2da,#14c8b2);color:#06231d;font-size:22px;font-weight:900;box-shadow:0 6px 22px rgba(47,230,207,.35)}
-#stop{width:46px;height:46px;border-radius:12px;padding:0;margin:0;background:var(--c-panel2);border:1px solid var(--c-line2);color:var(--c-ink);font-size:15px}
+#play{width:48px;height:48px;border-radius:50%;border:0;padding:0;margin:0;background:linear-gradient(135deg,#3ff2da,#14c8b2);color:#06231d;font-size:18px;font-weight:900;box-shadow:0 6px 22px rgba(47,230,207,.35)}
+#stop{width:42px;height:42px;border-radius:12px;padding:0;margin:0;background:var(--c-panel2);border:1px solid var(--c-line2);color:var(--c-ink);font-size:14px}
 label.vol{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--sub)}
 /* ---- channel monitor ---- */
 .mon-head{margin:18px 0 8px}
@@ -111,6 +111,70 @@ label.vol{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--sub
 .mgain.master .mgain-name{color:var(--c-accent)}
 #resetGains{font-size:13px;padding:6px 14px}
 #log{background:var(--c-inset);border:1px solid var(--c-line);border-radius:10px;padding:10px;font-family:var(--mono);font-size:12px;white-space:pre-wrap;height:110px;overflow:auto;margin:14px 0 0}
+/* ---- compact transport bar (v23) ----
+   The big console elements (cover / spectrum / seek bar /
+   channel monitor) moved to the pop-out player window
+   (?player=popup, #playerPopupSection below); the main page
+   keeps this compact bar so the load -> play flow fits on one
+   laptop screen. The mixer stays under it. */
+.compact-bar{display:flex;gap:12px;align-items:flex-start;background:var(--c-panel);border:1px solid var(--c-line);border-radius:14px;padding:12px 14px}
+.compact-bar #play{flex:0 0 auto}
+.compact-bar #stop{flex:0 0 auto;margin-top:3px}
+.compact-main{flex:1 1 auto;min-width:0}
+.compact-title-row{display:flex;align-items:center;gap:10px;min-width:0}
+#songTitle{font-size:17px;font-weight:900;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.compact-title-row #loopCount{margin-left:auto}
+#prog.mini{height:10px;margin:10px 2px 6px}
+#prog.mini #seekKnob{width:13px;height:13px;border-width:2px}
+#prog.mini #seekMark{display:none!important}
+.compact-sub{display:flex;flex-wrap:wrap;gap:4px 14px;font-family:var(--mono);font-size:11.5px;color:var(--c-dim)}
+#songFileName{color:var(--c-accent)}
+#pos{font-size:12.5px;color:var(--c-ink)}
+.compact-side{flex:0 0 auto;display:flex;flex-direction:column;gap:6px;align-items:stretch}
+#popoutPlayer{margin:0;font-size:13px;padding:7px 14px}
+.compact-side label.vol{justify-content:flex-end;font-size:12.5px}
+/* ---- pop-out player section (v23) ----
+   Present in every instance's DOM but shown ONLY in the
+   ?player=popup instance (body.popupPlayer below). Element ids
+   are pp-prefixed so the main page's console code (which uses
+   the unprefixed ids) never touches them; the pop-out's display
+   is driven by the player-remote state broadcasts
+   (src/player-remote.js). */
+#playerPopupSection{display:none}
+#ppSpectrum{display:block;width:100%;height:148px}
+#ppProg{position:relative;height:14px;margin:30px 2px 8px;background:#232c3b;border-radius:99px}
+#ppSeekLoop{position:absolute;top:0;bottom:0;background:rgba(255,180,84,.28);border-radius:0 99px 99px 0;display:none}
+#ppProgFill{position:absolute;left:0;top:0;bottom:0;width:0%;background:linear-gradient(90deg,#17b3a0,#2fe6cf);border-radius:99px}
+#ppSeekKnob{position:absolute;top:50%;left:0%;width:17px;height:17px;border-radius:50%;background:#fff;border:3px solid #17b3a0;transform:translate(-50%,-50%)}
+#ppSeekMark{position:absolute;top:-19px;transform:translateX(-50%);color:var(--c-amber);font-family:var(--mono);font-size:9.5px;display:none;white-space:nowrap}
+#ppPos{font-family:var(--mono);font-size:14px}
+#ppLoopCount{color:var(--c-amber);font-size:11.5px}
+#ppBarTick{margin-left:auto;color:var(--c-dim);font-size:11.5px}
+#ppPlay{width:60px;height:60px;border-radius:50%;border:0;padding:0;margin:0 6px 0 0;background:linear-gradient(135deg,#3ff2da,#14c8b2);color:#06231d;font-size:22px;font-weight:900;box-shadow:0 6px 22px rgba(47,230,207,.35)}
+#ppPlay:disabled{opacity:.4;box-shadow:none}
+#ppStop{width:46px;height:46px;border-radius:12px;padding:0;margin:0;background:var(--c-panel2);border:1px solid var(--c-line2);color:var(--c-ink);font-size:15px}
+#ppMonitor{display:grid;grid-template-columns:repeat(13,1fr);gap:5px}
+@media (max-width:900px){#ppMonitor{grid-template-columns:repeat(10,1fr)}}
+/* ---- pop-out player mode (v23) ----
+   「プレイヤーを別窓で開く」 opens this same page with
+   ?player=popup; that instance gets body.popupPlayer and shows
+   ONLY the player console section, stretched to fill the
+   window. No DOM ever moves between windows (the v13 lesson);
+   the console is a remote control + display for the main page
+   over BroadcastChannel (src/player-remote.js). */
+body.popupPlayer{padding:10px}
+body.popupPlayer main{max-width:none}
+body.popupPlayer .console{min-height:calc(100vh - 20px);display:flex;flex-direction:column}
+body.popupPlayer .deck-side,body.popupPlayer .notes{display:none}
+body.popupPlayer .deck{display:flex;flex:1 1 auto;min-height:0}
+body.popupPlayer .deck-main{flex:1 1 auto;display:flex;flex-direction:column;min-height:0;padding:0}
+body.popupPlayer .deck-main>section{display:none}
+body.popupPlayer #playerPopupSection{display:block;flex:1 1 auto;margin:0;border:0;border-radius:0;background:transparent;padding:18px 20px}
+/* ---- export panel folding (v23): collapsed by default ---- */
+.exp-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+#exportToggle{margin:0;font-size:12.5px;padding:5px 14px}
+.deck-side.collapsed #exportBody{display:none}
+.deck-side.collapsed .exp-head{margin-bottom:0}
 /* ---- export panel ---- */
 .exp-tabs{display:flex;background:var(--c-inset);border:1px solid var(--c-line);border-radius:99px;padding:4px;gap:4px;margin-bottom:16px}
 .exp-tab{flex:1;border-radius:99px;background:transparent;border:1px solid transparent;color:var(--c-dim);padding:8px 4px;margin:0;font-size:13.5px}
@@ -234,43 +298,66 @@ ul.samples li{padding:2px 0}
 <div class="console">
 <div class="cbar">
 <span class="cdot" style="background:#ff5f57"></span><span class="cdot" style="background:#febc2e"></span><span class="cdot" style="background:#28c840"></span>
-<span class="cbrand"><b>MMLDRV</b> PLAYER <span class="cver" id="appVersion">v22</span> — fmgen engine</span>
+<span class="cbrand"><b>MMLDRV</b> PLAYER <span class="cver" id="appVersion">v23</span> — fmgen engine</span>
 </div>
 <div class="deck">
 <div class="deck-main">
 
-<section id="playerSection">
+<section id="playerPopupSection">
 <div class="track-head">
 <div class="cover" aria-hidden="true"><svg viewBox="0 0 118 118" xmlns="http://www.w3.org/2000/svg"><rect width="118" height="118" fill="#05070a"/><g fill="#17b3a0"><rect x="10" y="66" width="7" height="30"/><rect x="21" y="54" width="7" height="42"/><rect x="32" y="72" width="7" height="24"/><rect x="43" y="44" width="7" height="52"/><rect x="54" y="60" width="7" height="36"/><rect x="65" y="76" width="7" height="20"/></g><rect x="43" y="44" width="7" height="10" fill="#ffb454"/><rect x="82" y="14" width="26" height="26" rx="3" fill="none" stroke="#2fe6cf" stroke-width="2"/><g stroke="#2fe6cf" stroke-width="2"><path d="M88 14v-6M96 14v-6M104 14v-6M88 46v-6M96 46v-6M104 46v-6M82 20h-6M82 28h-6M82 36h-6M114 20h-6M114 28h-6M114 36h-6"/></g><circle cx="95" cy="27" r="4" fill="#2fe6cf"/><path d="M8 104 Q 30 96, 52 102 T 110 100" fill="none" stroke="#2fe6cf" stroke-width="2"/></svg></div>
 <div class="track-meta">
-<div class="tfile" id="songFileName">NO SONG LOADED</div>
-<div class="ttitle" id="songTitle">WEB版MMLDRV</div>
-<div class="tsub" id="songMeta">mmldrv2 のMMLをブラウザだけで再生するプレイヤーです。YM2151 / YM2608 / SPW(SPPCM) の複数モジュールを同時再生します（FMコアは純正相当の fmgen WASM が既定）。MMLを貼り付けてエディタで編集し、そのまま再生できます。まずは「デモを読み込む」で試せます。</div>
-<div class="tchips" id="songChips"></div>
+<div class="tfile" id="ppFileName">NO SONG LOADED</div>
+<div class="ttitle" id="ppTitle">WEB版MMLDRV プレイヤー</div>
+<div class="tsub" id="ppMeta">メイン画面で曲を読み込むと、ここに曲情報が表示されます。再生・停止はメイン画面へ指令を送り、音はメイン画面から出ます。</div>
+<div class="tchips" id="ppChips"></div>
 </div>
 </div>
 <div class="spec-panel">
-<div class="spec-head"><span class="label">Spectrum — 64 Band</span><span class="pstate" id="playStateWrap"><span class="pdot"></span><span id="playState">STOPPED</span></span></div>
-<canvas id="spectrumCanvas" width="880" height="296"></canvas>
+<div class="spec-head"><span class="label">Spectrum — 32 Band</span><span class="pstate" id="ppStateWrap"><span class="pdot"></span><span id="ppState">STOPPED</span></span></div>
+<canvas id="ppSpectrum" width="880" height="296"></canvas>
 </div>
-<div id="prog"><div id="seekLoop"></div><div id="progFill"></div><div id="seekKnob"></div><div id="seekMark">▼ LOOP</div></div>
+<div id="ppProg"><div id="ppSeekLoop"></div><div id="ppProgFill"></div><div id="ppSeekKnob"></div><div id="ppSeekMark">▼ LOOP</div></div>
 <div class="posrow">
-<span id="pos">0:00.0 / 0:00.0（tick 0 / 0）</span>
-<span id="loopCount"></span>
-<span id="barTick">BAR 001 · TICK 0</span>
+<span id="ppPos">0:00.0 / 0:00.0（tick 0 / 0）</span>
+<span id="ppLoopCount"></span>
+<span id="ppBarTick">BAR 001 · TICK 0</span>
 </div>
 <div class="row transport">
-<button id="play" disabled>▶</button><button id="stop">■</button>
-<span id="status" class="note">曲を読み込んでください</span>
-<span class="spacer"></span>
+<button id="ppPlay" disabled>▶</button><button id="ppStop" disabled>■</button>
+<span id="ppStatus" class="note">メイン画面へ接続中…</span>
+</div>
+<div class="mon-head"><span class="label">Channel Monitor — チャンネル発音モニター</span></div>
+<div id="ppMonitor"><span class="note">メイン画面で曲を読み込むと発音モニターが出ます</span></div>
+</section>
+
+<section id="playerSection">
+<div class="compact-bar">
+<button id="play" disabled>▶</button>
+<button id="stop">■</button>
+<div class="compact-main">
+<div class="compact-title-row">
+<span id="songTitle">WEB版MMLDRV</span>
+<span class="pstate" id="playStateWrap"><span class="pdot"></span><span id="playState">STOPPED</span></span>
+<span id="loopCount"></span>
+</div>
+<div id="prog" class="mini"><div id="seekLoop"></div><div id="progFill"></div><div id="seekKnob"></div><div id="seekMark">▼ LOOP</div></div>
+<div class="compact-sub">
+<span id="songFileName">NO SONG LOADED</span>
+<span id="pos">0:00.0 / 0:00.0（tick 0 / 0）</span>
+<span id="barTick">BAR 001 · TICK 0</span>
+</div>
+</div>
+<div class="compact-side">
+<button id="popoutPlayer">プレイヤーを別窓で開く</button>
 <label class="vol">FMコア <select id="fmcore">
 <option value="fmgen" selected>fmgen（純正相当）</option>
 <option value="ymfm">ymfm</option>
 <option value="js">JS近似コア</option>
 </select></label>
 </div>
-<div class="mon-head"><span class="label">Channel Monitor — チャンネル発音モニター</span></div>
-<div id="chanMonitor"><span class="note">曲を読み込むと発音モニターが出ます</span></div>
+</div>
+<div class="row" style="margin-top:8px"><span id="status" class="note">曲を読み込んでください</span></div>
 <div class="mix-head"><span class="label">Module Mixer — モジュール別音量</span></div>
 <div class="note" style="margin-bottom:4px">基準バランスからの調整量です。プリセット曲は検証済みバランス、貼り付け／ファイルのMMLは等倍が基準。再生中の変更も即反映されます。M = ミュート、S = ソロ（このセッション限り）。調整量は曲ごとにこのブラウザへ自動保存され、次に同じ曲を読み込むと戻ります。上げすぎると音が割れることがあります</div>
 <div id="moduleGains"><span class="note">曲を読み込むとモジュールごとに調整できます</span></div>
@@ -366,7 +453,9 @@ ul.samples li{padding:2px 0}
 </section>
 
 </div>
-<aside class="deck-side" id="exportPanel">
+<aside class="deck-side collapsed" id="exportPanel">
+<div class="exp-head"><span class="label">Export — 書き出し</span><button id="exportToggle">開く</button></div>
+<div id="exportBody">
 <div class="exp-tabs">
 <button id="expTabVideo" class="exp-tab on">動画 MP4</button>
 <button id="expTabAudio" class="exp-tab">音声 WAV</button>
@@ -457,6 +546,7 @@ ul.samples li{padding:2px 0}
 <button id="cancelExport">キャンセル</button>
 </div>
 </div>
+</div>
 </aside>
 </div>
 </div>
@@ -504,6 +594,9 @@ window.addEventListener('load', () => {
         const vidText = await get(dir + 'video-export.js' + q);
         if (!vidText.includes('VIDEO_EXPORT_MODULE_VERSION')
           || !vidText.includes('mp4-muxer.js' + q)) stale.push('video-export.js');
+        const playerText = await get(dir + 'player-remote.js' + q);
+        if (!playerText.includes('PLAYER_REMOTE_MODULE_VERSION')
+          || !playerText.includes('version.js' + q)) stale.push('player-remote.js');
         const verText = await get(dir + 'version.js' + q);
         if (!verText.includes("APP_VERSION = '" + expected + "'")) stale.push('version.js');
         if (!stale.length) return;
@@ -520,5 +613,5 @@ window.addEventListener('load', () => {
   }, 300);
 });
 </script>
-<script type="module" src="app.js?v=v22"></script>
+<script type="module" src="app.js?v=v23"></script>
 </body></html>

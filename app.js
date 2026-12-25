@@ -14,20 +14,21 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v22';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v22';
-import { highlightText, markSelection } from './editor-highlight.js?v=v22';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v22';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v22';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v22';
-import { APP_VERSION } from './version.js?v=v22';
-import { mixGainsFor } from './mix-gains.js?v=v22';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v22';
-import { encodeSjis } from './sjis-encode.js?v=v22';
-import { createStoreZip } from './zip-store.js?v=v22';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v22';
-import * as wavExportModule from './wav-export.js?v=v22';
-import * as videoExportModule from './video-export.js?v=v22';
+import { tickToSec } from './compiler.js?v=v23';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v23';
+import { highlightText, markSelection } from './editor-highlight.js?v=v23';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v23';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v23';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v23';
+import * as playerRemoteModule from './player-remote.js?v=v23';
+import { APP_VERSION } from './version.js?v=v23';
+import { mixGainsFor } from './mix-gains.js?v=v23';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v23';
+import { encodeSjis } from './sjis-encode.js?v=v23';
+import { createStoreZip } from './zip-store.js?v=v23';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v23';
+import * as wavExportModule from './wav-export.js?v=v23';
+import * as videoExportModule from './video-export.js?v=v23';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -45,6 +46,24 @@ const IS_POPUP = new URLSearchParams(location.search).get('editor') === 'popup';
 if (IS_POPUP) {
   document.body.classList.add('popupEditor');
   document.title = 'MMLエディタ — WEB版MMLDRV';
+}
+// Pop-out player mode (v23): this same page, opened as
+// index.html?player=popup by the main page's
+// 「プレイヤーを別窓で開く」, boots as a player-console-only
+// window (body.popupPlayer CSS shows only #playerPopupSection).
+// The console there is a remote control + display for the main
+// page (src/player-remote.js): the audio engine, the samples
+// and the compiled song stay on the main page, exactly like the
+// editor pop-out. This instance must never act as a main page
+// itself — it creates neither the editor text sync (it has no
+// editor to sync, and a synced-but-empty peer could answer an
+// editor pop-out's hello with empty text) nor the editor remote
+// executor (it must not answer editor commands).
+const IS_PLAYER_POPUP = !IS_POPUP
+  && new URLSearchParams(location.search).get('player') === 'popup';
+if (IS_PLAYER_POPUP) {
+  document.body.classList.add('popupPlayer');
+  document.title = 'プレイヤー — WEB版MMLDRV';
 }
 // ---------- element wiring guard (v18) ----------
 // Every top-level control registration goes through wire(): when
@@ -661,7 +680,7 @@ function applyRemoteEditorState(s) {
   renderEditor();
 }
 try {
-  if (typeof BroadcastChannel !== 'undefined') {
+  if (typeof BroadcastChannel !== 'undefined' && !IS_PLAYER_POPUP) {
     const bc = new BroadcastChannel(editorChannelName(APP_VERSION));
     editorSync = createEditorSync({
       channel: bc,
@@ -819,7 +838,7 @@ async function executeRemoteCommand(cmd, payload) {
   return { ok: false, error: `未知の指令です: ${cmd}` };
 }
 try {
-  if (typeof BroadcastChannel !== 'undefined') {
+  if (typeof BroadcastChannel !== 'undefined' && !IS_PLAYER_POPUP) {
     const rbc = new BroadcastChannel(editorRemoteChannelName(APP_VERSION));
     if (IS_POPUP) {
       editorRemote = createEditorRemote({
@@ -851,6 +870,380 @@ try {
   editorRemote = null;
   if (IS_POPUP) setRemoteStatus('⚠ 別窓リモコンを開始できませんでした: ' + e.message);
   log('⚠ 別窓リモコンを開始できませんでした: ' + e.message);
+}
+
+// ---------- pop-out player console (2026-12-25; v23) ----------
+// The v21 console (cover / spectrum / channel monitor / big
+// seek bar) made the main page very tall, so v23 moves it into
+// a pop-out window — the same ?param=popup page-instance design
+// as the editor (v14/v15), over its own BroadcastChannel
+// protocol (src/player-remote.js; channel mmldrv-player:<ver>,
+// separate from both editor channels). The main page is the
+// hub: it owns the engine and broadcasts state. The pop-out is
+// a remote control + display: its 再生 / 停止 buttons send
+// commands (no MML text — the main page acts on the song IT has
+// loaded), and its cover / spectrum / seek bar / monitor render
+// from the hub's state broadcasts. No DOM moves between
+// windows, and opening is a single window.open in the click
+// handler with every outcome logged (the v13 lessons).
+let playerRemote = null; // hub (main page) or controller (player pop-out)
+let lastPosSec = 0;      // last worklet-reported playback position (s)
+// Generation guard, same pattern as the WAV/video ones (v19):
+// a namespace import, so a stale player-remote module degrades
+// to a warning + disabled pop-out instead of failing the whole
+// module graph at link time.
+function playerRemoteStale() {
+  return playerRemoteModule.PLAYER_REMOTE_MODULE_VERSION !== APP_VERSION
+    || typeof playerRemoteModule.createPlayerRemote !== 'function';
+}
+function currentTotalSec() {
+  return current ? (current.totalSec || tickToSec(current.song, current.built.totalTicks)) : 0;
+}
+// Full state for the pop-out console. Kept small: song identity,
+// module list, channel layout (for the monitor grid), loop
+// region and totals — never audio data or MML text.
+function buildPlayerState(extra = {}) {
+  const st = {
+    playing: vis.playing,
+    audioState: ctx ? ctx.state : 'none',
+    loopCount: loopCounter, sec: lastPosSec, tick: 0, at: Date.now(),
+    song: null, ...extra,
+  };
+  if (!current) return st;
+  const total = currentTotalSec();
+  const sec = vis.playing ? Math.min(visSec(), total) : lastPosSec;
+  st.sec = sec;
+  st.tick = secToTick(current.song, Math.min(sec, total));
+  const budget = songLoopBudget(1, false);
+  st.song = {
+    name: current.name,
+    title: current.song.title || '',
+    totalTicks: current.built.totalTicks,
+    totalSec: total,
+    usedCh: current.built.channelOps.length,
+    totalCh: current.song.channels.length,
+    tempo: (current.song.tempoMap && current.song.tempoMap.length) ? current.song.tempoMap[0].tempo : null,
+    modules: current.built.modules.map(m => ({ module: m.module, chip: m.chip })),
+    channels: monitorTimeline.map(t => ({ module: t.module, ch: t.ch, pcm: !!t.pcm })),
+    loopStartTick: budget && budget.hasLoop ? budget.loopStartTick : null,
+    loopStartSec: budget && budget.hasLoop ? tickToSec(current.song, budget.loopStartTick) : null,
+  };
+  return st;
+}
+function broadcastPlayerState(extra) {
+  if (playerRemote && !IS_PLAYER_POPUP) playerRemote.broadcastState(buildPlayerState(extra));
+}
+// Light periodic state while playing (~10 Hz, called from the
+// visual loop): position + 32 thinned spectrum bands (the
+// analyser's 64 halved by peak) + per-channel activity
+// (0=off / 1=on / 2=hot). The pop-out interpolates the position
+// locally between ticks, so the seek bar stays smooth at this
+// rate and the messages stay small.
+let lastPlayerTickAt = 0;
+function maybeBroadcastPlayerTick() {
+  if (!playerRemote || IS_PLAYER_POPUP || !vis.playing || !current) return;
+  const now = performance.now();
+  if (now - lastPlayerTickAt < 100) return;
+  lastPlayerTickAt = now;
+  const total = currentTotalSec();
+  const sec = Math.min(visSec(), total);
+  const tick = secToTick(current.song, sec);
+  const b64 = analyserBands();
+  const bands = [];
+  for (let i = 0; i < 32; i++) bands.push(Math.round(Math.max(b64[i * 2], b64[i * 2 + 1]) * 255));
+  const chanStates = (monitorTimeline.length && typeof videoExportModule.channelStatesAt === 'function')
+    ? videoExportModule.channelStatesAt(monitorTimeline, tick).map(s => (s.on ? (s.hot ? 2 : 1) : 0))
+    : [];
+  playerRemote.broadcastTick({
+    playing: true, sec, tick, at: Date.now(), bands, chanStates, loopCount: loopCounter,
+  });
+}
+// Hub side: execute a command from the player pop-out.
+async function executePlayerCommand(cmd) {
+  if (cmd === 'play') {
+    if (!current) return { ok: false, error: '曲が読み込まれていません' };
+    log('🖥 プレイヤー別窓からの指令で再生します');
+    return startPlayback();
+  }
+  if (cmd === 'stop') {
+    log('🖥 プレイヤー別窓からの指令で停止します');
+    stopPlayback();
+    return { ok: true, playing: false };
+  }
+  return { ok: false, error: `未知の指令です: ${cmd}` };
+}
+wire('popoutPlayer', 'click', () => {
+  if (IS_POPUP || IS_PLAYER_POPUP) return; // hidden in pop-out modes; never nest
+  let w = null;
+  try {
+    const url = new URL(location.href);
+    url.search = '?player=popup';
+    // Directly inside the user gesture, fresh '_blank' target on
+    // every click: no named-window reuse, no state to go stale.
+    w = window.open(url.href, '_blank', 'width=980,height=680');
+  } catch { w = null; }
+  if (w) {
+    log('ℹ プレイヤーを別窓で開きました（再生・停止はメイン画面へ指令を送ります。音はメイン画面から出ます）');
+    $('status').textContent = 'プレイヤーを別窓で開きました';
+    try { w.focus(); } catch { /* best effort */ }
+  } else {
+    log('⚠ 別窓を開けませんでした（ポップアップがブロックされた可能性があります）');
+    $('status').textContent = '別窓を開けませんでした';
+  }
+});
+
+// ----- pop-out side: console rendering from the broadcasts ---
+let ppSong = null;        // song info from the last full state
+let ppPlaying = false;
+let ppEnded = false;
+let ppSec = 0, ppAt = 0;  // last reported position + its wall-clock time
+let ppTick = 0;           // last reported tick (exact, from the hub)
+let ppTotalSec = 0;
+let ppBands = null;       // last 32-band spectrum (0..255 ints)
+let ppChanStates = null;  // last per-channel activity (0/1/2)
+let ppCells = [];
+let ppLoopCount = 0;
+function setPpStatus(text) {
+  const el = $('ppStatus');
+  if (el) el.textContent = text;
+}
+function setPpStateLabel(playing) {
+  const el = $('ppState');
+  if (el) el.textContent = playing ? 'PLAYING' : 'STOPPED';
+  const w = $('ppStateWrap');
+  if (w) w.classList.toggle('playing', !!playing);
+}
+function renderPpButtons() {
+  const p = $('ppPlay'), s = $('ppStop');
+  if (!p || !s) return;
+  p.disabled = !ppSong || ppPlaying;
+  s.disabled = !ppPlaying;
+}
+function renderPpSong() {
+  const fn = $('ppFileName'), ti = $('ppTitle'), me = $('ppMeta'), ch = $('ppChips');
+  const loopEl = $('ppSeekLoop'), markEl = $('ppSeekMark'), mon = $('ppMonitor');
+  ppCells = [];
+  if (!ppSong) {
+    if (fn) fn.textContent = 'NO SONG LOADED';
+    if (ti) ti.textContent = 'WEB版MMLDRV プレイヤー';
+    if (me) me.textContent = 'メイン画面で曲を読み込むと、ここに曲情報が表示されます。再生・停止はメイン画面へ指令を送り、音はメイン画面から出ます。';
+    if (ch) ch.innerHTML = '';
+    if (loopEl) loopEl.style.display = 'none';
+    if (markEl) markEl.style.display = 'none';
+    if (mon) mon.innerHTML = '<span class="note">メイン画面で曲を読み込むと発音モニターが出ます</span>';
+    const pos = $('ppPos');
+    if (pos) pos.textContent = '0:00.0 / 0:00.0（tick 0 / 0）';
+    const bt = $('ppBarTick');
+    if (bt) bt.textContent = 'BAR 001 · TICK 0';
+    return;
+  }
+  if (fn) fn.textContent = ppSong.name;
+  if (ti) ti.textContent = ppSong.title || ppSong.name;
+  if (me) me.textContent =
+    `${ppSong.usedCh}ch 使用（全${ppSong.totalCh}ch）${ppSong.tempo ? ` · テンポ ${ppSong.tempo}` : ''} · ${ppSong.totalTicks.toLocaleString()} tick`;
+  if (ch) {
+    let chips = ppSong.modules.map(m => `<span class="tchip">M${m.module} <b>${m.chip}</b></span>`).join('');
+    if (ppSong.loopStartSec != null)
+      chips += `<span class="tchip">LOOP <b>${fmtSec(ppSong.loopStartSec)}</b></span>`;
+    ch.innerHTML = chips;
+  }
+  if (loopEl && markEl) {
+    if (ppSong.loopStartTick != null && ppSong.totalTicks > 0) {
+      const from = ppSong.loopStartTick / ppSong.totalTicks * 100;
+      loopEl.style.display = 'block';
+      loopEl.style.left = from + '%';
+      loopEl.style.width = (100 - from) + '%';
+      markEl.style.display = 'block';
+      markEl.style.left = from + '%';
+    } else {
+      loopEl.style.display = 'none';
+      markEl.style.display = 'none';
+    }
+  }
+  if (mon) {
+    mon.innerHTML = '';
+    if (!ppSong.channels.length) {
+      mon.innerHTML = '<span class="note">発音モニター対象のチャンネルがありません</span>';
+    } else {
+      for (const t of ppSong.channels) {
+        const d = document.createElement('div');
+        d.className = 'chcell' + (t.pcm ? ' pcm' : '');
+        d.title = `M${t.module} ch${t.ch}`;
+        mon.appendChild(d);
+        ppCells.push(d);
+      }
+    }
+  }
+}
+function onPlayerRemoteState(state, kind) {
+  if (kind === 'tick') {
+    if (!ppSong) return; // ticks only make sense with a song
+    ppPlaying = !!state.playing;
+    ppSec = state.sec || 0;
+    ppAt = state.at || Date.now();
+    ppTick = state.tick || 0;
+    if (Array.isArray(state.bands)) ppBands = state.bands;
+    if (Array.isArray(state.chanStates)) ppChanStates = state.chanStates;
+    if (typeof state.loopCount === 'number') ppLoopCount = state.loopCount;
+    renderPpButtons();
+    return;
+  }
+  // Full state: song info + play state (load / play / stop /
+  // end / hello reply).
+  ppSong = state.song || null;
+  ppPlaying = !!state.playing;
+  ppEnded = !!state.ended;
+  ppSec = state.sec || 0;
+  ppAt = state.at || Date.now();
+  ppTick = state.tick || 0;
+  ppTotalSec = ppSong ? (ppSong.totalSec || 0) : 0;
+  if (typeof state.loopCount === 'number') ppLoopCount = state.loopCount;
+  if (!ppPlaying) { ppBands = null; ppChanStates = null; }
+  renderPpSong();
+  renderPpButtons();
+  setPpStateLabel(ppPlaying);
+  if (ppPlaying) setPpStatus('▶ メイン画面で再生中です');
+  else if (ppEnded) setPpStatus('メイン画面で再生が終了しました');
+  else if (state.audioState && state.audioState !== 'running' && state.audioState !== 'none')
+    setPpStatus('⚠ メイン画面の自動再生制限で音が出ていません（メイン画面を一度クリックしてから、もう一度再生してください）');
+  else setPpStatus('メイン画面と接続しています');
+}
+function ppDisplaySec() {
+  if (!ppPlaying) return ppSec;
+  // Interpolate from the last report using the shared wall
+  // clock (the hub stamps `at` with Date.now()); cap the drift
+  // so a stalled hub never runs the bar away on its own.
+  const drift = Math.min(1, Math.max(0, (Date.now() - ppAt) / 1000));
+  return ppTotalSec > 0 ? Math.min(ppSec + drift, ppTotalSec) : ppSec + drift;
+}
+function drawPpSpectrum() {
+  const g = canvasCtx('ppSpectrum');
+  if (!g) return;
+  const W = 880, H = 296;
+  g.fillStyle = '#070a0f';
+  g.fillRect(0, 0, W, H);
+  g.strokeStyle = 'rgba(255,255,255,0.05)';
+  for (let q = 1; q < 4; q++) {
+    const y = H * q / 4;
+    g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke();
+  }
+  const grad = g.createLinearGradient(0, H, 0, 0);
+  grad.addColorStop(0, '#0e7d72');
+  grad.addColorStop(0.65, '#2fe6cf');
+  grad.addColorStop(1, '#ffb454');
+  g.fillStyle = grad;
+  const n = 32, bw = W / n;
+  for (let b = 0; b < n; b++) {
+    const v = ppBands ? (ppBands[b] || 0) / 255 : 0;
+    const h = Math.max(3, v * H * 0.96);
+    g.fillRect(b * bw + bw * 0.18, H - h, bw * 0.64, h);
+  }
+}
+function ppRenderFrame() {
+  if (!IS_PLAYER_POPUP) return;
+  const sec = ppDisplaySec();
+  if (ppSong) {
+    const pos = $('ppPos');
+    if (pos) pos.textContent = `${fmtSec(sec)} / ${fmtSec(ppTotalSec)}（tick ${ppTick.toLocaleString()} / ${ppSong.totalTicks.toLocaleString()}）`;
+    const bt = $('ppBarTick');
+    if (bt) bt.textContent = `BAR ${String(Math.floor(ppTick / 768) + 1).padStart(3, '0')} · TICK ${ppTick.toLocaleString()}`;
+  }
+  const ratio = ppTotalSec > 0 ? Math.min(1, sec / ppTotalSec) : 0;
+  const fill = $('ppProgFill'), knob = $('ppSeekKnob');
+  if (fill) fill.style.width = (ratio * 100) + '%';
+  if (knob) knob.style.left = (ratio * 100) + '%';
+  const lc = $('ppLoopCount');
+  if (lc) lc.textContent = ppLoopCount > 0 ? `LOOP ×${ppLoopCount}` : '';
+  if (ppCells.length && ppSong) {
+    ppCells.forEach((cell, i) => {
+      const t = ppSong.channels[i];
+      const s = ppChanStates ? (ppChanStates[i] || 0) : 0;
+      cell.className = 'chcell' + (t && t.pcm ? ' pcm' : '')
+        + (s ? ' on' : '') + (s === 2 ? ' hot' : '');
+    });
+  }
+  drawPpSpectrum();
+}
+async function ppCommand(cmd) {
+  if (!playerRemote) {
+    setPpStatus('⚠ このブラウザでは別窓リモコン（BroadcastChannel）が使えません');
+    return;
+  }
+  setPpStatus(cmd === 'play' ? 'メイン画面で再生を実行中…' : 'メイン画面で停止を実行中…');
+  const r = await playerRemote.sendCommand(cmd);
+  if (r.timeout) {
+    setPpStatus('⚠ メイン画面が開いていません（応答がありませんでした）');
+    return;
+  }
+  if (cmd === 'play') {
+    if (r.playing) {
+      ppPlaying = true;
+      renderPpButtons();
+      setPpStateLabel(true);
+      setPpStatus('▶ メイン画面で再生中です');
+    } else if (r.audioState && r.audioState !== 'running') {
+      setPpStatus('⚠ メイン画面の自動再生制限で音が出ていません（メイン画面を一度クリックしてから、もう一度再生してください）');
+    } else {
+      setPpStatus(`⚠ メイン画面で再生を開始できませんでした${r.error ? ': ' + r.error : ''}`);
+    }
+    return;
+  }
+  ppPlaying = false;
+  renderPpButtons();
+  setPpStateLabel(false);
+  setPpStatus(r.ok ? '■ メイン画面で停止しました' : `⚠ 停止できませんでした: ${r.error || '不明なエラー'}`);
+}
+function ppInit() {
+  renderPpSong();
+  renderPpButtons();
+  drawPpSpectrum();
+  wire('ppPlay', 'click', () => ppCommand('play'));
+  wire('ppStop', 'click', () => ppCommand('stop'));
+  setPpStatus('メイン画面へ接続中…');
+  if (playerRemote) {
+    playerRemote.ping().then((alive) => {
+      if (!alive && !ppSong)
+        setPpStatus('⚠ メイン画面が開いていません（読み込み・再生にはメイン画面が必要です）');
+    });
+    playerRemote.requestState();
+  }
+  const loop = () => { ppRenderFrame(); requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+}
+try {
+  if (typeof BroadcastChannel !== 'undefined' && !playerRemoteStale()) {
+    const pbc = new BroadcastChannel(playerRemoteModule.playerRemoteChannelName(APP_VERSION));
+    if (IS_PLAYER_POPUP) {
+      playerRemote = playerRemoteModule.createPlayerRemote({
+        channel: pbc,
+        clientId: `player-pop:${Math.random().toString(36).slice(2)}`,
+        onState: onPlayerRemoteState,
+      });
+      ppInit();
+    } else if (!IS_POPUP) {
+      playerRemote = playerRemoteModule.createPlayerRemote({
+        channel: pbc,
+        clientId: `player-main:${Math.random().toString(36).slice(2)}`,
+        onCommand: executePlayerCommand,
+        onHello: () => broadcastPlayerState(),
+      });
+    }
+  } else if (IS_PLAYER_POPUP) {
+    setPpStatus(playerRemoteStale()
+      ? `⚠ プレイヤー別窓モジュールが古い版です（このページは ${APP_VERSION}）。全ファイルをアップロードし直し、Ctrl+Shift+R で再読み込みしてください`
+      : '⚠ このブラウザでは別窓リモコン（BroadcastChannel）が使えません');
+    renderPpSong();
+  }
+} catch (e) {
+  playerRemote = null;
+  if (IS_PLAYER_POPUP) setPpStatus('⚠ 別窓リモコンを開始できませんでした: ' + e.message);
+  log('⚠ プレイヤー別窓リモコンを開始できませんでした: ' + e.message);
+}
+// Generation report (v19 pattern): if the player-remote module
+// that was actually loaded belongs to another edition, say so
+// at startup instead of letting the pop-out fail silently.
+if (playerRemoteStale()) {
+  log(`⚠ プレイヤー別窓モジュールが古い版です（このページは ${APP_VERSION}、モジュールは ${playerRemoteModule.PLAYER_REMOTE_MODULE_VERSION || '不明'}）。全ファイルをアップロードし直し、Ctrl+Shift+R で再読み込みしてください`);
 }
 
 // ---------- console track head / seek loop region / monitor (v21) --
@@ -987,6 +1380,7 @@ function renderInfo() {
   items.push(...storeListItems());
   $('sampleList').innerHTML = items.join('');
   $('play').disabled = false;
+  lastPosSec = 0;
   $('pos').textContent = `0:00.0 / ${fmtSec(tickToSec(song, built.totalTicks))}（tick 0 / ${built.totalTicks}）`;
   $('progFill').style.width = '0%';
   const knob = $('seekKnob');
@@ -1021,6 +1415,7 @@ function loadMMLText(text, name, source) {
     renderInfo();
     $('diag').innerHTML = `<div class="err">⚠ コンパイルエラー${e.line ? `（${e.line}行目）` : ''}: ${e.message}</div>`;
     $('status').textContent = '読み込みに失敗しました';
+    broadcastPlayerState(); // the pop-out console clears with the song
     log(`⚠ ${name}: コンパイルエラー${e.line ? `（${e.line}行目）` : ''}: ${e.message}`);
     if (e.line && source !== 'preset') markErrorLine(e.line);
     return { ok: false, error: e.message, errorLine: e.line || null };
@@ -1049,6 +1444,7 @@ function loadMMLText(text, name, source) {
   log(`モジュール: ${built.modules.map(m => `M${m.module}=${m.chip}(${m.channels.length}ch/${m.notes}音)`).join('  ')}`);
   if (current.missing.length) log(`⚠ SPWサンプル未読込: ${current.missing.join(', ')}`);
   $('status').textContent = '準備完了 — 再生できます';
+  broadcastPlayerState(); // the pop-out console shows the new song
   return {
     ok: true, name,
     title: song.title || null,
@@ -1246,7 +1642,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v22');
+  await ctx.audioWorklet.addModule('worklet.js?v=v23');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1265,6 +1661,7 @@ async function ensureNode() {
     if (d.type === 'progress' && current) {
       const total = current.totalSec || tickToSec(current.song, current.built.totalTicks);
       const tick = secToTick(current.song, Math.min(d.sec, total));
+      lastPosSec = d.sec;
       $('status').textContent = '再生中…';
       $('pos').textContent = `${fmtSec(d.sec)} / ${fmtSec(total)}（tick ${tick} / ${current.built.totalTicks}）`;
       $('progFill').style.width = total > 0 ? Math.min(100, d.sec / total * 100) + '%' : '0%';
@@ -1279,12 +1676,14 @@ async function ensureNode() {
       $('status').textContent = '終了';
       stopVisuals('STOPPED');
       if (editorRemote) editorRemote.broadcastPlayState({ playing: false, ended: true });
+      broadcastPlayerState({ ended: true });
     }
     if (d.type === 'looped') {
       log('↩ ループしました');
       loopCounter++;
       const lc = $('loopCount');
       if (lc) lc.textContent = `LOOP ×${loopCounter}`;
+      broadcastPlayerState();
     }
     if (d.type === 'missing') log('⚠ サンプル未デコード: ' + d.file);
     if (d.type === 'note') log('ℹ ' + d.msg);
@@ -1304,11 +1703,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v22')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v23')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v22')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v23')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -1335,6 +1734,7 @@ async function startPlayback() {
     log('⚠ ブラウザの自動再生制限で音が出ていません（この画面を一度クリックすると再生されます）');
   if (editorRemote)
     editorRemote.broadcastPlayState({ playing: audioState === 'running', audioState });
+  broadcastPlayerState();
   return { ok: true, playing: audioState === 'running', audioState };
 }
 function stopPlayback() {
@@ -1342,6 +1742,7 @@ function stopPlayback() {
   $('status').textContent = '停止';
   stopVisuals('STOPPED');
   if (editorRemote) editorRemote.broadcastPlayState({ playing: false });
+  broadcastPlayerState();
 }
 wire('play', 'click', () => { startPlayback(); });
 wire('stop', 'click', () => { stopPlayback(); });
@@ -1494,6 +1895,7 @@ function visLoop() {
     const total = current.totalSec || tickToSec(current.song, current.built.totalTicks);
     updateMonitor(secToTick(current.song, Math.min(visSec(), total)));
   }
+  maybeBroadcastPlayerTick();
   for (const [mod, r] of moduleRows)
     r.meterFill.style.width = (meterBase(mod) * (0.25 + 0.75 * level) * 100).toFixed(1) + '%';
   const mm = $('masterMeter');
@@ -1508,6 +1910,7 @@ function visLoop() {
 function startVisuals() {
   vis.playing = true;
   vis.baseSec = 0;
+  lastPosSec = 0;
   vis.baseAt = performance.now();
   loopCounter = 0;
   const lc = $('loopCount');
@@ -1573,11 +1976,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v22')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v23')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v22')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v23')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }
@@ -1726,6 +2129,15 @@ function setExpTab(tab) {
 }
 wire('expTabVideo', 'click', () => setExpTab('video'));
 wire('expTabAudio', 'click', () => setExpTab('audio'));
+// Export panel folding (v23): the panel starts collapsed so
+// the main page stays compact; the toggle opens it in place.
+wire('exportToggle', 'click', () => {
+  const panel = $('exportPanel');
+  if (!panel) return;
+  const collapsed = panel.classList.toggle('collapsed');
+  const btn = $('exportToggle');
+  if (btn) btn.textContent = collapsed ? '開く' : '閉じる';
+});
 function segWire(selector, fn) {
   document.querySelectorAll(selector).forEach(btn =>
     btn.addEventListener('click', () => fn(btn)));
@@ -1875,4 +2287,4 @@ updateExportSpecs();
 }
 drawIdleVisuals();
 renderEditor();
-if (!IS_POPUP) loadPresets(); // the pop-out is editor-only: no presets/playback
+if (!IS_POPUP && !IS_PLAYER_POPUP) loadPresets(); // pop-outs are single-purpose: no presets/playback of their own

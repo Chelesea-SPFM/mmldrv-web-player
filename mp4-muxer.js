@@ -18,6 +18,29 @@
 // Creation/modification times are written as 0 (deterministic
 // output for identical input — the unit verification relies on
 // it, and players accept 0).
+//
+// Container compatibility (v23, 2026-12-25): the v22 files were
+// healthy streams (ffmpeg decoded real audio from them) but
+// Windows Media Player (Media Foundation) treated them as
+// music files with no sound and a wrong duration. A box-level
+// diff against an ffmpeg remux of the SAME streams pinned the
+// divergence to the sample entries / esds, and this muxer now
+// matches ffmpeg's structure there:
+//   - esds: ES_ID is the audio track's ID (was 0 — a reserved
+//     value), every descriptor length uses ffmpeg's 4-byte
+//     long form, and maxBitrate/avgBitrate are MEASURED from
+//     the samples (was a fixed nominal 192000).
+//   - btrt boxes in BOTH sample entries (avc1 and mp4a) with
+//     the same measured bitrates, as ffmpeg writes them.
+//   - colr (nclx) in avc1 when the caller supplies the colour
+//     description (the exporter passes the BT.709 set its
+//     encoder actually produces — see src/video-export.js).
+// The measured bitrate formula — floor(totalBytes * 8 *
+// timescale / durationUnits) for both max and avg — reproduces
+// ffmpeg's values exactly for the video track and for the
+// audio maxBitrate of the reference file; ffmpeg's audio
+// avgBitrate differs by 2 bit/s (its own rounding path),
+// which is documented in WORKLOG v23 and is immaterial.
 
 function u8(...bytes) { return Uint8Array.from(bytes); }
 function str4(s) { return Uint8Array.from([...s].map(c => c.charCodeAt(0))); }
@@ -50,13 +73,15 @@ function u64be(n) {
   v.setUint32(4, n % 4294967296);
   return b;
 }
-// MP4 descriptor length: 7-bit chunks, high bit = continuation.
+// MP4 descriptor length in ffmpeg's form (v23): ALWAYS the
+// 4-byte long form (0x80 0x80 0x80 0xNN for the payload sizes
+// used here). The compact 1-byte form is valid MPEG-4 systems
+// syntax, but ffmpeg writes the long form and strict container
+// readers follow ffmpeg — see the header note.
 function descLen(n) {
-  const bytes = [];
-  let v = n;
-  do { bytes.unshift(v & 0x7f); v >>= 7; } while (v > 0);
-  for (let i = 0; i < bytes.length - 1; i++) bytes[i] |= 0x80;
-  return Uint8Array.from(bytes);
+  return u8(
+    0x80 | ((n >> 21) & 0x7f), 0x80 | ((n >> 14) & 0x7f),
+    0x80 | ((n >> 7) & 0x7f), n & 0x7f);
 }
 function descriptor(tag, payload) {
   return concat([u8(tag), descLen(payload.length), payload]);
@@ -81,15 +106,46 @@ export function audioSpecificConfig(sampleRate, channels) {
   return u8((v >> 8) & 0xff, v & 0xff);
 }
 
-function buildEsds({ asc, maxBitrate = 0, avgBitrate = 0 }) {
-  const decSpecific = descriptor(0x05, asc);
+// Measured bitrates for a track, computed from the samples
+// themselves (v23): floor(totalBytes * 8 * timescale /
+// durationUnits), used for BOTH max and avg — the same value
+// ffmpeg's remux writes for the video track and (within its
+// 2 bit/s rounding difference on audio avg) for audio. The
+// nominal encoder bitrate is NOT used: a fixed 192000 in the
+// v21/v22 esds understated the real ~195k of the actual file.
+function measuredBitrates(track) {
+  const totalBytes = track.samples.reduce((a, s) => a + s.data.length, 0);
+  const durUnits = trackDurationUnits(track);
+  const avg = durUnits > 0 ? Math.floor(totalBytes * 8 * track.timescale / durUnits) : 0;
+  return { maxBitrate: avg, avgBitrate: avg };
+}
+
+// btrt (MPEG-4 bitrate box): bufferSizeDB + max/avg bitrate.
+// ffmpeg writes one into BOTH sample entries (v23).
+function btrtBox(track) {
+  const { maxBitrate, avgBitrate } = measuredBitrates(track);
+  return box('btrt', u32be(0), u32be(maxBitrate), u32be(avgBitrate));
+}
+
+function buildEsds(track) {
+  const { maxBitrate, avgBitrate } = measuredBitrates(track);
+  const decSpecific = descriptor(0x05, track.asc);
+  // The DecoderSpecificInfo is NESTED INSIDE the
+  // DecoderConfigDescriptor (its declared length covers it) —
+  // the ISO 14496-1 layout ffmpeg writes (v23; our earlier
+  // files placed it as a sibling with the config length set
+  // to the bare 13-byte body, which lenient parsers accept
+  // and strict ones misread).
   const decConfig = descriptor(0x04, concat([
     u8(0x40, 0x15),                 // objectTypeIndication = AAC, streamType = audio
     u8(0, 0, 0),                    // bufferSizeDB
     u32be(maxBitrate), u32be(avgBitrate),
+    decSpecific,
   ]));
   const slConfig = descriptor(0x06, u8(0x02));
-  const es = descriptor(0x03, concat([u16be(0), u8(0), decConfig, decSpecific, slConfig]));
+  // ES_ID = the track's own ID (v23; was 0, a reserved value
+  // that strict readers reject).
+  const es = descriptor(0x03, concat([u16be(track.id), u8(0), decConfig, slConfig]));
   return fullBox('esds', 0, 0, es);
 }
 
@@ -128,7 +184,15 @@ function stbl(track, chunkOffsets, useCo64) {
       u8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), // compressor name (32 bytes, empty)
       u16be(0x0018), u16be(0xffff),                // depth + pre_defined
-      box('avcC', track.avcC));                    // avcC box around the record
+      box('avcC', track.avcC),                     // avcC box around the record
+      // colr (nclx) + btrt, in ffmpeg's order (v23). colr is
+      // emitted only when the caller supplied the colour
+      // description the encoder actually used.
+      ...(track.color ? [box('colr',
+        str4('nclx'),
+        u16be(track.color.primaries), u16be(track.color.transfer),
+        u16be(track.color.matrix), u8(track.color.fullRange ? 0x80 : 0x00))] : []),
+      btrtBox(track));
     parts.push(fullBox('stsd', 0, 0, u32be(1), avc1));
   } else {
     const mp4a = box('mp4a',
@@ -137,7 +201,8 @@ function stbl(track, chunkOffsets, useCo64) {
       u16be(track.channels), u16be(16),            // channel count + sample size
       u16be(0), u16be(0),                          // pre_defined + reserved
       u32be(track.sampleRate << 16),               // 16.16 fixed
-      buildEsds(track));
+      buildEsds(track),
+      btrtBox(track));
     parts.push(fullBox('stsd', 0, 0, u32be(1), mp4a));
   }
   parts.push(stts(track.samples));
@@ -187,8 +252,13 @@ function trak(track, chunkOffsets, useCo64, movieTimescale) {
 
 // Usage:
 //   const mux = new Mp4Muxer();
-//   const vt = mux.addVideoTrack({ width, height });
+//   const vt = mux.addVideoTrack({ width, height, color });
+//     color (optional) = { primaries, transfer, matrix,
+//     fullRange } — written as a colr (nclx) box in avc1.
 //   const at = mux.addAudioTrack({ sampleRate, channels });
+//     (esds/btrt bitrates are measured from the samples at
+//     finalize time; the maxBitrate/avgBitrate options below
+//     are accepted for compatibility and superseded.)
 //   vt.avcC = <AVCDecoderConfigurationRecord bytes, i.e. the
 //              WebCodecs decoderConfig.description>;  // before finalize()
 //   at.asc = <AudioSpecificConfig bytes>;   // optional (computed when omitted)
@@ -200,8 +270,8 @@ export class Mp4Muxer {
     this.tracks = [];
     this.order = []; // { track, sample } in add order = mdat order
   }
-  addVideoTrack({ width, height, timescale = 1000000 }) {
-    const t = { kind: 'video', id: this.tracks.length + 1, width, height, timescale, samples: [], avcC: null };
+  addVideoTrack({ width, height, timescale = 1000000, color = null }) {
+    const t = { kind: 'video', id: this.tracks.length + 1, width, height, timescale, samples: [], avcC: null, color };
     this.tracks.push(t);
     return t;
   }

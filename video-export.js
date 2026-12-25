@@ -35,13 +35,13 @@
 // exportSongToMp4 refuses to hand back a file whose audio track
 // is empty or grossly shorter than the video (assertExportComplete).
 
-import { APP_VERSION } from './version.js?v=v22';
+import { APP_VERSION } from './version.js?v=v23';
 import {
   EXPORT_SAMPLE_RATE, loadEngineClass, renderSongToPcm,
   applyFadeOut, audibleFrames, loopBudget,
-} from './wav-export.js?v=v22';
-import { Mp4Muxer } from './mp4-muxer.js?v=v22';
-import { tickToSec } from './compiler.js?v=v22';
+} from './wav-export.js?v=v23';
+import { Mp4Muxer } from './mp4-muxer.js?v=v23';
+import { tickToSec } from './compiler.js?v=v23';
 
 // Generation marker (same pattern as wav-export, v19): app.js
 // compares this against its own APP_VERSION before every video
@@ -458,7 +458,17 @@ export async function exportSongToMp4({
     ? tickToSec(song, pcm.budget.loopStartTick) / pcm.seconds : null;
 
   const mux = new Mp4Muxer();
-  const vt = mux.addVideoTrack({ width, height });
+  const vt = mux.addVideoTrack({
+    width, height,
+    // Colour description for the avc1 entry's colr box (v23):
+    // at these sizes the browser encodes the canvas frames as
+    // BT.709 limited range — evidenced by the SPS VUI of a
+    // real exported file (ffprobe on the user's v22 exelica
+    // export: primaries bt709, transfer iec61966-2-1, matrix
+    // bt709, range tv), and by the identical colr values in
+    // ffmpeg's remux of that file (nclx 1/13/1, full-range 0).
+    color: { primaries: 1, transfer: 13, matrix: 1, fullRange: false },
+  });
   const at = mux.addAudioTrack({
     sampleRate: sr, channels: 2, maxBitrate: audioBitrate, avgBitrate: audioBitrate,
   });

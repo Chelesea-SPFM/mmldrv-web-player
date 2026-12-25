@@ -1,0 +1,197 @@
+// Player console remote between the main page and the pop-out
+// player window (2026-12-25, v23).
+//
+// Why this exists: the v21 console redesign (cover + spectrum +
+// channel monitor + big seek bar) made the main page very tall.
+// The user asked for the player console to live in a pop-out
+// window too — 「プレイヤーも別窓がいい」 — the same way the
+// editor already does since v14/v15. So v23 moves the big
+// console elements into a ?player=popup page instance and keeps
+// only a compact transport bar on the main page.
+//
+// The design follows src/editor-remote.js exactly, because the
+// constraints are the same: the audio engine, the samples and
+// the compiled song live ONLY on the main page, so the pop-out
+// is a remote control + display, never a second player. It
+// sends play/stop COMMANDS (no MML text — the main page acts on
+// the song IT has loaded), and the main page broadcasts STATE:
+//   - 'state' (full): song info (name/title/modules/channel
+//     layout/loop region/totals), play state, position. Sent on
+//     load / play / stop / end and in reply to a pop-out's
+//     'hello'.
+//   - 'tick' (light, ~10 Hz while playing): position, 32 thinned
+//     spectrum bands (0..255 ints) and per-channel activity
+//     (0=off, 1=on, 2=hot). Small on purpose: the pop-out
+//     interpolates the position locally between ticks.
+// Every command resolves — with the hub's result, or with an
+// explicit timeout result when no main page answers (the pop-out
+// then says 「メイン画面が開いていません」 instead of doing
+// nothing). Request ids are prefixed with the clientId, exactly
+// like the editor remote, so two pop-outs can never settle each
+// other's requests.
+//
+// Protocol (plain objects on the channel; `from` is the sender's
+// clientId and is filtered exactly like src/editor-remote.js):
+//   { kind: 'ping', from, id }                  — presence probe
+//   { kind: 'pong', from, id }                  — hub alive
+//   { kind: 'hello', from }                     — a freshly
+//     opened pop-out asks for the current full state.
+//   { kind: 'cmd', from, id, cmd }              — cmd is
+//     'play' | 'stop' (no payload: the main page's loaded song).
+//   { kind: 'result', from, id, cmd, ok, ... }  — the hub's
+//     structured outcome for the cmd with the same id.
+//   { kind: 'state', from, ... }                — full state
+//     broadcast by the hub (see app.js buildPlayerState).
+//   { kind: 'tick', from, ... }                 — light periodic
+//     broadcast while playing (see app.js buildPlayerTick).
+//
+// The transport is injected ({ postMessage, onmessage }), so
+// the protocol is verifiable headlessly with a fake bus
+// (tools/verify-player-remote.mjs). In the app it is a real
+// BroadcastChannel named by playerRemoteChannelName(APP_VERSION)
+// — a channel of its own, separate from BOTH the editor text
+// sync (mmldrv-editor:) and the editor remote (mmldrv-remote:),
+// so the three protocols can never interleave, and versioned
+// for the same stale-cache reason as the others.
+
+import { APP_VERSION } from './version.js?v=v23';
+
+export const PLAYER_REMOTE_MODULE_VERSION = APP_VERSION;
+
+export function playerRemoteChannelName(version) {
+  return `mmldrv-player:${version}`;
+}
+
+export function createPlayerRemote(deps) {
+  const {
+    channel,            // { postMessage(msg), onmessage (settable), close?() }
+    clientId,           // unique per page instance
+    onCommand = null,   // hub side: async (cmd) => result object
+    onHello = null,     // hub side: () => void (a pop-out asked for state)
+    onState = null,     // controller side: (state, kind) => void; kind is 'state' | 'tick'
+    timeoutMs = 8000,   // command round-trip budget before "no answer"
+    pingTimeoutMs = 1500,
+  } = deps;
+
+  let seq = 0;
+  const pending = new Map(); // id -> { resolve, timer }
+
+  function settle(id, value) {
+    const p = pending.get(id);
+    if (!p) return;
+    pending.delete(id);
+    clearTimeout(p.timer);
+    p.resolve(value);
+  }
+
+  channel.onmessage = (ev) => {
+    const msg = ev && ev.data;
+    if (!msg || typeof msg !== 'object' || msg.from === clientId) return;
+    if (msg.kind === 'ping') {
+      // Only a hub answers presence probes; a controller must
+      // never make another controller believe a main page exists.
+      if (onCommand) channel.postMessage({ kind: 'pong', from: clientId, id: msg.id });
+      return;
+    }
+    if (msg.kind === 'pong') {
+      settle(msg.id, { ok: true, pong: true });
+      return;
+    }
+    if (msg.kind === 'hello') {
+      // Only the hub serves state; controllers ignore hellos.
+      if (onHello) onHello();
+      return;
+    }
+    if (msg.kind === 'result') {
+      const { kind, from, id, ...result } = msg;
+      settle(id, result);
+      return;
+    }
+    if (msg.kind === 'state' || msg.kind === 'tick') {
+      if (onState) {
+        const { kind, from, ...state } = msg;
+        onState(state, kind);
+      }
+      return;
+    }
+    if (msg.kind === 'cmd') {
+      if (!onCommand) return; // controllers never execute
+      const { id, cmd } = msg;
+      Promise.resolve()
+        .then(() => onCommand(cmd))
+        .then((result) => {
+          channel.postMessage({ kind: 'result', from: clientId, id, cmd, ...(result || { ok: true }) });
+        })
+        .catch((e) => {
+          channel.postMessage({
+            kind: 'result', from: clientId, id, cmd,
+            ok: false, error: String((e && e.message) || e),
+          });
+        });
+    }
+  };
+
+  function request(kind, fields, budgetMs) {
+    // Request ids must be unique across ALL controllers, not
+    // just per sender: results are broadcast to every pop-out,
+    // so two pop-outs whose counters both start at 1 would
+    // settle each other's requests (the editor remote learned
+    // this in v15; see tools/verify-editor-remote.mjs).
+    const id = `${clientId}#${++seq}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        resolve({ ok: false, timeout: true, error: 'no-response' });
+      }, budgetMs);
+      pending.set(id, { resolve, timer });
+      try {
+        channel.postMessage({ kind, from: clientId, id, ...fields });
+      } catch (e) {
+        settle(id, { ok: false, error: String((e && e.message) || e) });
+      }
+    });
+  }
+
+  return {
+    // Controller: send a command to the main page. Resolves with
+    // the hub's result object, or { ok:false, timeout:true }
+    // when no main page answered within timeoutMs.
+    sendCommand(cmd) {
+      return request('cmd', { cmd }, timeoutMs);
+    },
+    // Controller: is a main page (hub) alive? Resolves true on
+    // pong, false on timeout.
+    async ping() {
+      const r = await request('ping', {}, pingTimeoutMs);
+      return !!(r && r.ok && r.pong);
+    },
+    // Controller: ask the hub to broadcast its full state (sent
+    // once on pop-out boot; the reply is the broadcast 'state',
+    // which every controller receives).
+    requestState() {
+      try {
+        channel.postMessage({ kind: 'hello', from: clientId });
+      } catch { /* channel gone: the ping path reports it */ }
+    },
+    // Hub: broadcast the full state (song info + play state).
+    broadcastState(state) {
+      try {
+        channel.postMessage({ kind: 'state', from: clientId, ...(state || {}) });
+      } catch { /* channel gone: nothing to notify */ }
+    },
+    // Hub: broadcast the light periodic tick (position /
+    // spectrum / channel activity while playing).
+    broadcastTick(tick) {
+      try {
+        channel.postMessage({ kind: 'tick', from: clientId, ...(tick || {}) });
+      } catch { /* channel gone: nothing to notify */ }
+    },
+    pendingCount: () => pending.size,
+    dispose() {
+      for (const id of [...pending.keys()])
+        settle(id, { ok: false, error: 'disposed' });
+      channel.onmessage = null;
+      if (typeof channel.close === 'function') channel.close();
+    },
+  };
+}
