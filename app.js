@@ -14,21 +14,21 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v24';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v24';
-import { highlightText, markSelection } from './editor-highlight.js?v=v24';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v24';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v24';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v24';
-import * as playerRemoteModule from './player-remote.js?v=v24';
-import { APP_VERSION } from './version.js?v=v24';
-import { mixGainsFor } from './mix-gains.js?v=v24';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v24';
-import { encodeSjis } from './sjis-encode.js?v=v24';
-import { createStoreZip } from './zip-store.js?v=v24';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v24';
-import * as wavExportModule from './wav-export.js?v=v24';
-import * as videoExportModule from './video-export.js?v=v24';
+import { tickToSec } from './compiler.js?v=v25';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v25';
+import { highlightText, markSelection } from './editor-highlight.js?v=v25';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v25';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v25';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v25';
+import * as playerRemoteModule from './player-remote.js?v=v25';
+import { APP_VERSION } from './version.js?v=v25';
+import { mixGainsFor } from './mix-gains.js?v=v25';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v25';
+import { encodeSjis } from './sjis-encode.js?v=v25';
+import { createStoreZip } from './zip-store.js?v=v25';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v25';
+import * as wavExportModule from './wav-export.js?v=v25';
+import * as videoExportModule from './video-export.js?v=v25';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -933,17 +933,40 @@ function buildPlayerState(extra = {}) {
 function broadcastPlayerState(extra) {
   if (playerRemote && !IS_PLAYER_POPUP) playerRemote.broadcastState(buildPlayerState(extra));
 }
-// Light periodic state while playing (~10 Hz, called from the
-// visual loop): position + 32 thinned spectrum bands (the
-// analyser's 64 halved by peak) + per-channel activity
-// (0=off / 1=on / 2=hot). The pop-out interpolates the position
-// locally between ticks, so the seek bar stays smooth at this
-// rate and the messages stay small.
+// Light periodic state while playing (~10 Hz): position + 32
+// thinned spectrum bands (the analyser's 64 halved by peak) +
+// per-channel activity (0=off / 1=on / 2=hot). The pop-out
+// interpolates the position locally between ticks, so the seek
+// bar stays smooth at this rate and the messages stay small.
+//
+// v25 — the tick has THREE drivers, because the first alone
+// starved on iPad (user report 2026-12-25: プレイヤー別窓で
+// スペクトラムが動かない):
+//   1. the rAF visual loop below (smooth ~10 Hz while the main
+//      page is visible — the desktop case, unchanged);
+//   2. the AudioWorklet 'progress' handler (message events are
+//      delivered to a HIDDEN page; rAF is not — on iPad the
+//      user watches the pop-out tab while the main page sits
+//      hidden, so driver 1 never ran and no tick ever left);
+//   3. a plain setInterval safety net started with playback
+//      (hidden-page timers throttle to ~1 Hz in Safari but
+//      never fully stop, so the stream degrades, never dies).
+// On top of those, the pop-out itself PULLS ticks with
+// 'sample' requests (player-remote.js) from its own visible
+// render loop, and this function answers them promptly via
+// the fromSample path. Position comes from visSec(), which
+// extrapolates on performance.now() from the last worklet
+// progress rebase, so it stays true while hidden; the analyser
+// snapshot is read at answer time from the still-running audio
+// graph, so the bands are fresh, not replayed.
 let lastPlayerTickAt = 0;
-function maybeBroadcastPlayerTick() {
+function maybeBroadcastPlayerTick(fromSample = false) {
   if (!playerRemote || IS_PLAYER_POPUP || !vis.playing || !current) return;
   const now = performance.now();
-  if (now - lastPlayerTickAt < 100) return;
+  // Regular cadence ~10 Hz; a sample request is floored lower
+  // (40 ms) so the answer feels immediate, while several
+  // pop-outs sampling at once still cannot flood the channel.
+  if (now - lastPlayerTickAt < (fromSample ? 40 : 100)) return;
   lastPlayerTickAt = now;
   const total = currentTotalSec();
   const sec = Math.min(visSec(), total);
@@ -957,6 +980,17 @@ function maybeBroadcastPlayerTick() {
   playerRemote.broadcastTick({
     playing: true, sec, tick, at: Date.now(), bands, chanStates, loopCount: loopCounter,
   });
+}
+// v25 driver 3: the interval safety net (see the driver list
+// above maybeBroadcastPlayerTick). Started/stopped with the
+// visuals so it exists exactly while playing.
+let playerTickTimer = 0;
+function startPlayerTickTimer() {
+  stopPlayerTickTimer();
+  playerTickTimer = setInterval(() => maybeBroadcastPlayerTick(), 500);
+}
+function stopPlayerTickTimer() {
+  if (playerTickTimer) { clearInterval(playerTickTimer); playerTickTimer = 0; }
 }
 // Hub side: execute a command from the player pop-out.
 async function executePlayerCommand(cmd) {
@@ -1001,6 +1035,9 @@ let ppTick = 0;           // last reported tick (exact, from the hub)
 let ppTotalSec = 0;
 let ppBands = null;       // last 32-band spectrum (0..255 ints)
 let ppChanStates = null;  // last per-channel activity (0/1/2)
+let ppTickAt = 0;         // Date.now() when the last tick arrived (v25)
+let ppBandsShown = new Float32Array(32); // decayed spectrum display values (v25)
+let ppLastSampleAt = 0;   // last 'sample' pull, performance.now() basis (v25)
 let ppCells = [];
 let ppLoopCount = 0;
 function setPpStatus(text) {
@@ -1082,6 +1119,7 @@ function onPlayerRemoteState(state, kind) {
     ppSec = state.sec || 0;
     ppAt = state.at || Date.now();
     ppTick = state.tick || 0;
+    ppTickAt = Date.now(); // freshness clock for the v25 decay/staleness rules
     if (Array.isArray(state.bands)) ppBands = state.bands;
     if (Array.isArray(state.chanStates)) ppChanStates = state.chanStates;
     if (typeof state.loopCount === 'number') ppLoopCount = state.loopCount;
@@ -1098,7 +1136,7 @@ function onPlayerRemoteState(state, kind) {
   ppTick = state.tick || 0;
   ppTotalSec = ppSong ? (ppSong.totalSec || 0) : 0;
   if (typeof state.loopCount === 'number') ppLoopCount = state.loopCount;
-  if (!ppPlaying) { ppBands = null; ppChanStates = null; }
+  if (!ppPlaying) { ppBands = null; ppChanStates = null; ppBandsShown.fill(0); }
   renderPpSong();
   renderPpButtons();
   setPpStateLabel(ppPlaying);
@@ -1132,15 +1170,46 @@ function drawPpSpectrum() {
   grad.addColorStop(0.65, '#2fe6cf');
   grad.addColorStop(1, '#ffb454');
   g.fillStyle = grad;
+  // v25 display smoothing: bars attack instantly to the newest
+  // tick values and sag gently between ticks (×0.97 per frame),
+  // so a ~7-10 Hz feed reads as a living analyser instead of
+  // steps. When no tick has arrived for over ~1.2 s the target
+  // becomes zero — the bars fall away and rest flat. Starved
+  // data is shown as starved: never frozen mid-air (the iPad
+  // bug's visible symptom) and never invented.
+  const fresh = ppBands && (Date.now() - ppTickAt) <= 1200;
   const n = 32, bw = W / n;
   for (let b = 0; b < n; b++) {
-    const v = ppBands ? (ppBands[b] || 0) / 255 : 0;
+    const target = fresh ? (ppBands[b] || 0) : 0;
+    const shown = ppBandsShown[b];
+    ppBandsShown[b] = target >= shown ? target : shown * 0.97;
+    const v = ppBandsShown[b] / 255;
     const h = Math.max(3, v * H * 0.96);
     g.fillRect(b * bw + bw * 0.18, H - h, bw * 0.64, h);
   }
 }
 function ppRenderFrame() {
   if (!IS_PLAYER_POPUP) return;
+  // v25: while playing, PULL a fresh tick ~7x/s. This loop is
+  // the visible page's rAF — on iPad the pop-out is the
+  // foreground tab while the main page sits hidden, where its
+  // own rAF-driven tick driver never runs (the v23 starvation).
+  // The hub answers from its BroadcastChannel message handler,
+  // which a hidden page still services, so the stream now flows
+  // at the pop-out's pace instead of the hidden page's.
+  if (ppPlaying && playerRemote) {
+    const now = performance.now();
+    if (now - ppLastSampleAt >= 150) {
+      ppLastSampleAt = now;
+      playerRemote.requestSample();
+    }
+    // Staleness safety net: if even pulled ticks stop arriving
+    // (hub throttled to a standstill), the monitor cells go
+    // dark after 1.5 s rather than claiming old notes are still
+    // sounding. The spectrum decays on the same ppTickAt clock
+    // in drawPpSpectrum.
+    if (ppChanStates && Date.now() - ppTickAt > 1500) ppChanStates = null;
+  }
   const sec = ppDisplaySec();
   if (ppSong) {
     const pos = $('ppPos');
@@ -1226,6 +1295,9 @@ try {
         clientId: `player-main:${Math.random().toString(36).slice(2)}`,
         onCommand: executePlayerCommand,
         onHello: () => broadcastPlayerState(),
+        // v25: the pop-out pulls fresh ticks (it is the visible
+        // page when this one is hidden); answer promptly.
+        onSample: () => maybeBroadcastPlayerTick(true),
       });
     }
   } else if (IS_PLAYER_POPUP) {
@@ -1642,7 +1714,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v24');
+  await ctx.audioWorklet.addModule('worklet.js?v=v25');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1671,6 +1743,12 @@ async function ensureNode() {
       if (bt) bt.textContent = `BAR ${String(Math.floor(tick / 768) + 1).padStart(3, '0')} · TICK ${tick.toLocaleString()}`;
       vis.baseSec = d.sec;
       vis.baseAt = performance.now();
+      // v25 driver 2: a tick rides out on worklet progress
+      // messages too — they reach a hidden main page (iPad tab
+      // model) where the rAF visual loop is suspended, which is
+      // exactly when the pop-out used to starve. The ~10 Hz
+      // throttle inside maybeBroadcastPlayerTick still applies.
+      maybeBroadcastPlayerTick();
     }
     if (d.type === 'ended') {
       $('status').textContent = '終了';
@@ -1703,11 +1781,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v24')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v25')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v24')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v25')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -1961,6 +2039,7 @@ function startVisuals() {
   vis.baseSec = 0;
   lastPosSec = 0;
   vis.baseAt = performance.now();
+  startPlayerTickTimer(); // v25 driver 3 (interval safety net)
   loopCounter = 0;
   const lc = $('loopCount');
   if (lc) lc.textContent = '';
@@ -1970,6 +2049,7 @@ function startVisuals() {
 }
 function stopVisuals(state) {
   vis.playing = false;
+  stopPlayerTickTimer();
   cancelAnimationFrame(vis.raf);
   setPlayState(state || 'STOPPED');
   updateMonitor(-1);
@@ -2025,11 +2105,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v24')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v25')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v24')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v25')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }

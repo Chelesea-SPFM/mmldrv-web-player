@@ -23,6 +23,19 @@
 //     spectrum bands (0..255 ints) and per-channel activity
 //     (0=off, 1=on, 2=hot). Small on purpose: the pop-out
 //     interpolates the position locally between ticks.
+//   - 'sample' (v25): the pop-out ASKS for a fresh tick. Until
+//     v24 the hub sent ticks only from its requestAnimationFrame
+//     visual loop — and on iPad the pop-out is a foreground tab
+//     while the main page sits hidden in another tab, where rAF
+//     never runs, so no tick ever left the main page and the
+//     pop-out spectrum froze (user report, 2026-12-25). The
+//     pop-out is the VISIBLE page, so its own timers/rAF run at
+//     full rate: it now pulls a tick every ~150 ms while
+//     playing, and the hub answers from the message handler —
+//     message events are delivered to hidden pages, unlike rAF.
+//     The hub additionally drives ticks from its AudioWorklet
+//     progress messages and a plain interval (see app.js), so
+//     the stream degrades in rate when throttled, never stops.
 // Every command resolves — with the hub's result, or with an
 // explicit timeout result when no main page answers (the pop-out
 // then says 「メイン画面が開いていません」 instead of doing
@@ -44,6 +57,9 @@
 //     broadcast by the hub (see app.js buildPlayerState).
 //   { kind: 'tick', from, ... }                 — light periodic
 //     broadcast while playing (see app.js buildPlayerTick).
+//   { kind: 'sample', from }                   — controller
+//     asks the hub for a fresh tick NOW (v25; fire-and-forget,
+//     the answer is the ordinary 'tick' broadcast).
 //
 // The transport is injected ({ postMessage, onmessage }), so
 // the protocol is verifiable headlessly with a fake bus
@@ -54,7 +70,7 @@
 // so the three protocols can never interleave, and versioned
 // for the same stale-cache reason as the others.
 
-import { APP_VERSION } from './version.js?v=v24';
+import { APP_VERSION } from './version.js?v=v25';
 
 export const PLAYER_REMOTE_MODULE_VERSION = APP_VERSION;
 
@@ -68,6 +84,7 @@ export function createPlayerRemote(deps) {
     clientId,           // unique per page instance
     onCommand = null,   // hub side: async (cmd) => result object
     onHello = null,     // hub side: () => void (a pop-out asked for state)
+    onSample = null,    // hub side: () => void (a pop-out asked for a fresh tick, v25)
     onState = null,     // controller side: (state, kind) => void; kind is 'state' | 'tick'
     timeoutMs = 8000,   // command round-trip budget before "no answer"
     pingTimeoutMs = 1500,
@@ -100,6 +117,13 @@ export function createPlayerRemote(deps) {
     if (msg.kind === 'hello') {
       // Only the hub serves state; controllers ignore hellos.
       if (onHello) onHello();
+      return;
+    }
+    if (msg.kind === 'sample') {
+      // Only the hub answers sampling requests (v25); a
+      // controller must never make another controller believe
+      // ticks are being served.
+      if (onSample) onSample();
       return;
     }
     if (msg.kind === 'result') {
@@ -171,6 +195,19 @@ export function createPlayerRemote(deps) {
     requestState() {
       try {
         channel.postMessage({ kind: 'hello', from: clientId });
+      } catch { /* channel gone: the ping path reports it */ }
+    },
+    // Controller (v25): ask the hub to broadcast a fresh tick
+    // now. Fire-and-forget — the reply is the ordinary 'tick'
+    // broadcast, so there is nothing to settle and no pending
+    // entry. The pop-out calls this from its own render loop
+    // while playing: the pop-out is the visible page in exactly
+    // the situation where the hub's rAF loop is suspended
+    // (iPad tab model), and the request travels as a channel
+    // message, which a hidden page still receives and answers.
+    requestSample() {
+      try {
+        channel.postMessage({ kind: 'sample', from: clientId });
       } catch { /* channel gone: the ping path reports it */ }
     },
     // Hub: broadcast the full state (song info + play state).
