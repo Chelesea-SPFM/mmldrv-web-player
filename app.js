@@ -14,23 +14,23 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v30';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v30';
-import { highlightText, markSelection } from './editor-highlight.js?v=v30';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v30';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v30';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v30';
-import * as playerRemoteModule from './player-remote.js?v=v30';
-import { APP_VERSION } from './version.js?v=v30';
-import { mixGainsFor } from './mix-gains.js?v=v30';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v30';
-import { encodeSjis } from './sjis-encode.js?v=v30';
-import { createStoreZip } from './zip-store.js?v=v30';
-import { loadSongGains, saveSongGains, parseSavedGains } from './gain-store.js?v=v30';
-import * as wavExportModule from './wav-export.js?v=v30';
-import * as videoExportModule from './video-export.js?v=v30';
-import * as followModule from './follow.js?v=v30';
-import * as editorHighlightModule from './editor-highlight.js?v=v30';
+import { tickToSec } from './compiler.js?v=v31';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v31';
+import { highlightText, markSelection } from './editor-highlight.js?v=v31';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v31';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v31';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v31';
+import * as playerRemoteModule from './player-remote.js?v=v31';
+import { APP_VERSION } from './version.js?v=v31';
+import { mixGainsFor } from './mix-gains.js?v=v31';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v31';
+import { encodeSjis } from './sjis-encode.js?v=v31';
+import { createStoreZip } from './zip-store.js?v=v31';
+import { loadSongGains, saveSongGains, parseSavedGains } from './gain-store.js?v=v31';
+import * as wavExportModule from './wav-export.js?v=v31';
+import * as videoExportModule from './video-export.js?v=v31';
+import * as followModule from './follow.js?v=v31';
+import * as editorHighlightModule from './editor-highlight.js?v=v31';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -2044,7 +2044,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v30');
+  await ctx.audioWorklet.addModule('worklet.js?v=v31');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -2127,11 +2127,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v30')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v31')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v30')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v31')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   const readyP = new Promise(res => { readyWaiter = res; });
@@ -2203,7 +2203,9 @@ wire('stop', 'click', () => { stopPlayback(); });
 function masterVolume() {
   const el = $('vol');
   const n = el ? parseInt(el.value, 10) : NaN;
-  return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 100;
+  // Default master volume is 50% (v30, user request 2026-12-26);
+  // the sliders themselves also start at value="50" in index.html.
+  return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 50;
 }
 function applyMasterVolume(v) {
   const n = playerRemoteModule && typeof playerRemoteModule.clampMasterVolume === 'function'
@@ -2510,11 +2512,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v30')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v31')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v30')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v31')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }
@@ -2535,9 +2537,9 @@ function buildExportInit(loopsBool) {
     fmCore: ($('fmcore') && $('fmcore').value) || 'fmgen',
     neutralMix: current.source !== 'preset',
     moduleGains: userGainsForInit(),
+    moduleBalances: balancesForInit(),
   };
 }
-    moduleBalances: balancesForInit(),
 async function exportWavFile() {
   if (exportingWav) return;
   if (!current) { log('⚠ 書き出す曲が読み込まれていません'); return; }
