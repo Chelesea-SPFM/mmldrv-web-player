@@ -24,7 +24,7 @@
 // L command (vibrato) is likewise a sidecar op ('ssgVib'), consumed by
 // SSGCore.setVib with the same LFO model as the FM channels.
 
-import { CARRIERS, scaleTL, glideSteps, glideToneAt, pitchEvents, tremoloSteps, arpOffsetAt } from './ym2151.js?v=v29';
+import { CARRIERS, scaleTL, glideSteps, glideToneAt, pitchEvents, tremoloSteps, arpOffsetAt } from './ym2151.js?v=v30';
 
 export const OPNA_CLOCK = 7987200;
 // SSG section clock on real OPNA hardware: master / 4 = 1.9968 MHz, and
@@ -38,11 +38,11 @@ export const OPNA_CLOCK = 7987200;
 // envelope rates also become hardware-true with this clock.
 export const SSG_CLOCK = OPNA_CLOCK / 4;
 
-export function freqToFnum(freq) {
+export function freqToFnum(freq, clock = OPNA_CLOCK) {
   let block = 0;
-  let fnum = Math.round(freq * 144 * Math.pow(2, 21) / OPNA_CLOCK);
-  while (fnum > 2047 && block < 7) { block++; fnum = Math.round(freq * 144 * Math.pow(2, 21 - block) / OPNA_CLOCK); }
-  while (fnum < 1024 && block > 0) { block--; fnum = Math.round(freq * 144 * Math.pow(2, 21 - block) / OPNA_CLOCK); }
+  let fnum = Math.round(freq * 144 * Math.pow(2, 21) / clock);
+  while (fnum > 2047 && block < 7) { block++; fnum = Math.round(freq * 144 * Math.pow(2, 21 - block) / clock); }
+  while (fnum < 1024 && block > 0) { block--; fnum = Math.round(freq * 144 * Math.pow(2, 21 - block) / clock); }
   return { fnum: Math.max(1, Math.min(2047, fnum)), block };
 }
 export const midiToFreq = (m) => 440 * Math.pow(2, (m - 69) / 12);
@@ -116,11 +116,33 @@ export function genuineSsgTP(midi, detune, tbl) {
 const KEYCH = [0, 1, 2, 4, 5, 6]; // 0x28 key on/off channel codes for FM1..6
 
 export class YM2608Driver {
-  constructor(moduleNo) {
+  // opts (v30, for the OPN family subclasses YM2203Driver /
+  // YM2610Driver in drivers/opn-family.js):
+  //   clock       chip clock for CreateFreqTbl (default OPNA_CLOCK)
+  //   fmCount     number of FM channels from ch 1 (default 6)
+  //   ssgFirst    first SSG channel number (default 7)
+  //   monoPan     FM pan is fixed centre: 0xB4 always written 0xC0
+  //               (YM2203 has no pan; its driver ignores changePan)
+  //   rhythmAddr  setRhythmVolume target register (0x11 on YM2608,
+  //               0x101 = ADPCM-A total level on YM2610, null =
+  //               no rhythm volume on YM2203)
+  //   diagPrefix  diagnostics.unsupported key prefix
+  constructor(moduleNo, opts = {}) {
     this.module = moduleNo;
     this.chState = new Map();
-    this.freqTbl = buildFreqTbl(OPNA_CLOCK); // genuine CreateFreqTbl (above)
-    this.ssgTbl = buildSsgFreqTbl(OPNA_CLOCK); // genuine SSG table (above)
+    this.clock = opts.clock ?? OPNA_CLOCK;
+    this.fmCount = opts.fmCount ?? 6;
+    this.ssgFirst = opts.ssgFirst ?? 7;
+    this.monoPan = !!opts.monoPan;
+    this.rhythmAddr = opts.rhythmAddr === undefined ? 0x11 : opts.rhythmAddr;
+    this.diagPrefix = opts.diagPrefix ?? 'ym2608';
+    this.freqTbl = buildFreqTbl(this.clock); // genuine CreateFreqTbl (above)
+    this.ssgTbl = buildSsgFreqTbl(this.clock); // genuine SSG table (above)
+  }
+  // MdlDrvYM2608::setRhythmVolume: reg = trunc(v * 63 / 127).
+  rhythmOp(tick, value) {
+    if (this.rhythmAddr === null) return null;
+    return { tick, addr: this.rhythmAddr, data: Math.trunc(value * 63 / 127) };
   }
   state(ch) {
     if (!this.chState.has(ch)) this.chState.set(ch, { tone: null, toneObj: null, vol: 1, pan: 3, mixer: 1, eg: null, trem: false, spEnv: null });
@@ -137,7 +159,7 @@ export class YM2608Driver {
   fmToneOps(ops, tick, part, cho, toneObj, vol127, pan, tlMode = false, eg = null) {
     const { al, fb } = toneObj;
     const B = part ? 0x100 : 0x000;
-    const lr = pan === 1 ? 0x80 : pan === 2 ? 0x40 : 0xC0;
+    const lr = this.monoPan ? 0xC0 : (pan === 1 ? 0x80 : pan === 2 ? 0x40 : 0xC0);
     ops.push({ tick, addr: B + 0xB0 + cho, data: (fb << 3) | al });
     ops.push({ tick, addr: B + 0xB4 + cho, data: lr });
     // Tone rows are LOGICAL OP1..OP4; OPN register slots are ordered
@@ -167,9 +189,9 @@ export class YM2608Driver {
   compileChannel(chan, song, diagnostics) {
     const ops = [];
     const ch = chan.ch;
-    if (ch >= 1 && ch <= 6) return this.compileFM(chan, song, ops, ch);
-    if (ch >= 7 && ch <= 9) return this.compileSSG(chan, song, ops, ch - 7);
-    if (diagnostics) diagnostics.unsupported['ym2608:ch' + ch] = (diagnostics.unsupported['ym2608:ch' + ch] || 0) + 1;
+    if (ch >= 1 && ch <= this.fmCount) return this.compileFM(chan, song, ops, ch);
+    if (ch >= this.ssgFirst && ch <= this.ssgFirst + 2) return this.compileSSG(chan, song, ops, ch - this.ssgFirst);
+    if (diagnostics) diagnostics.unsupported[this.diagPrefix + ':ch' + ch] = (diagnostics.unsupported[this.diagPrefix + ':ch' + ch] || 0) + 1;
     return ops;
   }
   compileFM(chan, song, ops, ch) {
@@ -203,8 +225,8 @@ export class YM2608Driver {
         continue;
       }
       if (ev.type === 'rhythmVol') {
-        // MdlDrvYM2608::setRhythmVolume: 0x11 = trunc(v * 63 / 127).
-        ops.push({ tick: ev.tick, addr: 0x11, data: Math.trunc(ev.value * 63 / 127) });
+        const rop = this.rhythmOp(ev.tick, ev.value); // setRhythmVolume (chip-specific register)
+        if (rop) ops.push(rop);
         continue;
       }
       if (ev.type !== 'note') continue;
@@ -314,7 +336,8 @@ export class YM2608Driver {
         continue;
       }
       if (ev.type === 'rhythmVol') {
-        ops.push({ tick: ev.tick, addr: 0x11, data: Math.trunc(ev.value * 63 / 127) });
+        const rop = this.rhythmOp(ev.tick, ev.value);
+        if (rop) ops.push(rop);
         continue;
       }
       if (ev.type !== 'note') continue;

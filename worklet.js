@@ -9,13 +9,15 @@
 // Ops are dispatched in segments between op timestamps
 // (sample-accurate to the op, rendering in sub-blocks).
 
-import { YM2151Core, YM2608Core } from './fm-core.js?v=v29';
-import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v29';
-import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v29';
-import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v29';
-import { SPWFx } from './spw-fx.js?v=v29';
-import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v29';
-import { QUARTER } from './compiler.js?v=v29';
+import { YM2151Core, YM2608Core } from './fm-core.js?v=v30';
+import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v30';
+import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v30';
+import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v30';
+import { SPWFx } from './spw-fx.js?v=v30';
+import { SPPCMDevice, sppcmNoiseSample } from './sppcm-device.js?v=v30';
+import { OPNBCore } from './opnb-core.js?v=v30';
+import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v30';
+import { QUARTER } from './compiler.js?v=v30';
 
 // SPW rule-D tail fade (seconds), per sample class: after key-off the
 // voice plays out the current sample pass, but under a raised-cosine
@@ -87,6 +89,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     // channel's local frame 0; it advances by periodFrames at every
     // wrap, so an op's global firing frame is op.at + offset.
     this.channels = [];
+    this.initGen = 0; // init generation counter (see onMsg 'init')
     this.progressCh = null; // channel state with the largest endFrame
     // (drives the progress position and the 'looped' notification)
     this.totalOps = 0;
@@ -95,6 +98,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     this.spwFx = new Map(); // module -> SPWFx (EF reverb/echo for SPW modules)
     this.mixGains = null; // module -> amplitude gain (docs/BALANCE.md), null = unity
     this.userGains = new Map(); // module -> user amplitude multiplier (UI module
+    this.userBalances = new Map(); // module -> {fm, ssg} user FM/SSG balance (v30)
     // volume sliders), applied ON TOP of the staging gain (mixGains / unity).
     // Set via init (d.moduleGains) and live 'moduleGain' / 'moduleGains'
     // messages; absent = 1 (no change). See tools/verify-module-gains.mjs.
@@ -122,7 +126,23 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     return user === undefined ? base : base * user;
   }
   onMsg(d) {
-    if (d.type === 'init') { this.initAsync(d); return; }
+    if (d.type === 'init') {
+      // Generation guard (v30): a new init supersedes any init
+      // still in flight. initAsync awaits WASM instantiation, so
+      // two inits started back-to-back (play pressed, another MML
+      // dropped, play pressed again) used to interleave: the older
+      // init could commit its channels/cores AFTER the newer one,
+      // leaving the engine playing a stale song -- or none, which
+      // the user heard as "dropped a new MML during playback and
+      // it won't sound" (2026-12-26). The generation counter makes
+      // a superseded init abort at its next await point instead.
+      const gen = ++this.initGen;
+      this.ready = false;
+      this.playing = false;
+      this.pendingPlay = false;
+      this.initAsync(d, gen);
+      return;
+    }
     if (d.type === 'moduleGain') { // live slider move during playback
       if (typeof d.module === 'number' && isFinite(d.gain)) this.userGains.set(d.module, d.gain);
       return;
@@ -132,11 +152,36 @@ class MMLDrvEngine extends AudioWorkletProcessor {
         if (isFinite(g)) this.userGains.set(Number(m), g);
       return;
     }
+    if (d.type === 'moduleBalance') { // FM/SSG balance slider (v30)
+      if (typeof d.module === 'number' && isFinite(d.fm) && isFinite(d.ssg)) {
+        this.userBalances.set(d.module, { fm: d.fm, ssg: d.ssg });
+        const e = this.cores.get(d.module);
+        if (e && e.core && e.core.setFmSsgBalance) e.core.setFmSsgBalance(d.fm, d.ssg);
+      }
+      return;
+    }
+    if (d.type === 'moduleBalances') { // bulk set (e.g. balance reset)
+      if (d.balances) for (const [m, b] of Object.entries(d.balances)) {
+        if (!b || !isFinite(b.fm) || !isFinite(b.ssg)) continue;
+        const mod = Number(m);
+        this.userBalances.set(mod, { fm: b.fm, ssg: b.ssg });
+        const e = this.cores.get(mod);
+        if (e && e.core && e.core.setFmSsgBalance) e.core.setFmSsgBalance(b.fm, b.ssg);
+      }
+      return;
+    }
     if (d.type === 'play') {
       if (!this.ready) { this.pendingPlay = true; return; }
       for (const st of this.channels) { st.idx = 0; st.offset = 0; st.done = false; }
       this.frame = 0; this.voices = [];
+      this.sppcmRingUntil = 0;
       for (const fx of this.spwFx.values()) fx.reset();
+      // SPPCM devices hold register state; a fresh play restarts
+      // them from the power-on state (v30).
+      for (const entry of this.cores.values()) {
+        if (entry.kind === 'sppcm') { entry.core.reset(); entry.devState.clear(); }
+        if (entry.kind === 'opnb') entry.core.clearVoices();
+      }
       this.playing = true;
       return;
     }
@@ -147,7 +192,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
       return;
     }
   }
-  async initAsync(d) {
+  async initAsync(d, gen = this.initGen) {
     // FM core selection (d.fmCore): 'fmgen' (default) / 'ymfm' / 'js'.
     // WASM cores fall back fmgen -> ymfm -> JS approximation.
     // The WASM bytes MUST arrive in this init message
@@ -167,11 +212,25 @@ class MMLDrvEngine extends AudioWorkletProcessor {
         catch (e) { this.port.postMessage({ type: 'note', msg: 'ymfm 読込失敗、JSコアで代替します: ' + (e && e.message || e) }); }
       }
     }
+    if (gen !== this.initGen) return; // superseded while awaiting a core (v30)
     // YM2151 cores run at the module's genuine chip clock (assigned
     // in song-builder: first YM2151 module 4 MHz, others
     // 3.579545 MHz), matching the driver's setToneNo compensation.
     const mk2151 = (clock = 3579545) => kind === 'fmgen' ? new YM2151FmgenCore(fmgenMod, clock) : kind === 'ymfm' ? new YM2151YmfmCore(ymfmMod, clock) : new YM2151Core();
     const mk2608 = () => kind === 'fmgen' ? new YM2608FmgenCore(fmgenMod, 1996800) : kind === 'ymfm' ? new YM2608YmfmCore(ymfmMod, 1996800) : new YM2608Core(1996800);
+    // YM2203 (v30): the OPNA core at clock 7159090 reproduces the
+    // genuine chip exactly — FM f = fnum * 7159090 / (144 * 2^(21-b))
+    // equals the YM2203 hardware f = fnum * 3579545 / (72 * 2^(21-b)),
+    // and its internal PSG runs at 7159090/4 = 1789772.5 Hz, the
+    // genuine YM2203 SSG clock (3579545/2). The JS SSGCore takes
+    // the same 1789772.5. The driver's tables are built at 7159090
+    // (drivers/opn-family.js). No fmgen/ymfm OPN class exists in
+    // the shipped WASM (fmgen 008 ships OPM/OPNA only), so the
+    // register stream is translated onto OPNA — see docs/OPN_OPNB.md.
+    const mk2203 = () => kind === 'fmgen' ? new YM2608FmgenCore(fmgenMod, 1789772.5, 7159090) : kind === 'ymfm' ? new YM2608YmfmCore(ymfmMod, 1789772.5, 7159090) : new YM2608Core(1789772.5, 7159090);
+    // YM2610 (v30): FM/SSG are OPNA at 8000000 exactly; ADPCM-A/B
+    // are JS voices in the OPNBCore adapter.
+    const mk2610fm = () => kind === 'fmgen' ? new YM2608FmgenCore(fmgenMod, 2000000, 8000000) : kind === 'ymfm' ? new YM2608YmfmCore(ymfmMod, 2000000, 8000000) : new YM2608Core(2000000, 8000000);
     this.tempoMap = d.tempoMap;
     this.cores.clear();
     this.spwFx.clear();
@@ -183,7 +242,18 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     for (const mod of d.modules) {
       if (mod.chip === 'YM2151') { const c = mk2151(mod.clock ?? 3579545); c.sampleRate = sampleRate; this.cores.set(mod.module, { kind: 'fm', core: c }); }
       else if (mod.chip === 'YM2608') { const c = mk2608(); c.sampleRate = sampleRate; if (c.ssg) c.ssg.sampleRate = sampleRate; if (kind === 'fmgen' && ssgTrims && ssgTrims.has(mod.module)) c.ssgTrim = ssgTrims.get(mod.module); this.cores.set(mod.module, { kind: 'fm', core: c }); }
-      else if (mod.chip === 'SPW' || mod.chip === 'SPPCM') { this.cores.set(mod.module, { kind: 'spw' }); this.spwFx.set(mod.module, new SPWFx(sampleRate)); }
+      else if (mod.chip === 'SPW') { this.cores.set(mod.module, { kind: 'spw' }); this.spwFx.set(mod.module, new SPWFx(sampleRate)); }
+      else if (mod.chip === 'SPPCM') {
+        // v30: SPPCM modules render through the faithful virtual
+        // device port (sppcm-device.js), NOT the SPW voice model,
+        // and EF goes to the device's own delay/feedback network —
+        // no SPWFx is created for them (docs/SPPCM_DEVICE.md).
+        const dev = new SPPCMDevice();
+        dev.sampleRate = sampleRate;
+        this.cores.set(mod.module, { kind: 'sppcm', core: dev, devState: new Map(), sampleCache: new Map() });
+      }
+      else if (mod.chip === 'YM2203') { const c = mk2203(); c.sampleRate = sampleRate; if (c.ssg) c.ssg.sampleRate = sampleRate; this.cores.set(mod.module, { kind: 'fm', core: c }); }
+      else if (mod.chip === 'YM2610') { const fm = mk2610fm(); fm.sampleRate = sampleRate; if (fm.ssg) fm.ssg.sampleRate = sampleRate; const c = new OPNBCore(fm, sampleRate); this.cores.set(mod.module, { kind: 'opnb', core: c }); }
     }
     this.port.postMessage({ type: 'note', msg: kind === 'fmgen' ? 'FMコア: fmgen (WASM)' : kind === 'ymfm' ? 'FMコア: ymfm (WASM)' : 'FMコア: JS近似' });
     this.mixGains = d.neutralMix ? null : mixGainsFor(d.modules);
@@ -193,6 +263,16 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     this.userGains.clear();
     if (d.moduleGains) for (const [m, g] of Object.entries(d.moduleGains))
       if (isFinite(g)) this.userGains.set(Number(m), g);
+    // User FM/SSG balances (v30): applied to the cores right away
+    // (the fmgen core creates its SSG twin on demand); (1, 1) is
+    // the default and reproduces the pre-v30 mix exactly.
+    this.userBalances.clear();
+    if (d.moduleBalances) for (const [m, b] of Object.entries(d.moduleBalances))
+      if (b && isFinite(b.fm) && isFinite(b.ssg)) this.userBalances.set(Number(m), { fm: b.fm, ssg: b.ssg });
+    for (const [m, b] of this.userBalances) {
+      const e = this.cores.get(m);
+      if (e && e.core && e.core.setFmSsgBalance) e.core.setFmSsgBalance(b.fm, b.ssg);
+    }
     if (this.mixGains) {
       this.port.postMessage({ type: 'note', msg: 'ミックスバランス調整を適用しました (docs/BALANCE.md)' });
     }
@@ -308,6 +388,16 @@ class MMLDrvEngine extends AudioWorkletProcessor {
       if (v) { v.gainL = op.gainL * (v.clsGain ?? 1); v.gainR = op.gainR * (v.clsGain ?? 1); }
       return;
     }
+    if (entry && entry.kind === 'sppcm') { this.dispatchSppcm(entry, op); return; }
+    if (entry && entry.kind === 'opnb' && op.type && op.type.startsWith('adpcm')) {
+      // YM2610 ADPCM-A/B ops; everything else (register writes,
+      // vib / ssgEnv sidecars) falls through to the generic core
+      // path below — OPNBCore forwards them to its OPNA core.
+      if (!entry.core.adpcmOp(op, this.samples) && op.file) {
+        if (!this.missing.has(op.file)) { this.missing.add(op.file); this.port.postMessage({ type: 'missing', file: op.file }); }
+      }
+      return;
+    }
     if (!entry || !entry.core) return;
     const core = entry.core;
     if (op.addr !== undefined) core.write(op.addr, op.data);
@@ -334,6 +424,144 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     let tempo = this.tempoMap[0][1];
     for (const [t, tp] of this.tempoMap) { if (t > tick) break; tempo = tp; }
     return tempo;
+  }
+  // ---- SPPCM device adapter (v30) ----
+  // Per-channel adapter state for an SPPCM module entry: the
+  // genuine driver's per-channel bookkeeping that lives between
+  // the register writes (current volume/pan for the envelope path,
+  // the envelope machine itself, the current sample's rate).
+  sppState(entry, ch) {
+    let st = entry.devState.get(ch);
+    if (!st) {
+      st = { env: null, envKey: false, keyTrig: false, chanVol: 127, panL: 127, panR: 127, rate: 0, lastL: -1, lastR: -1 };
+      entry.devState.set(ch, st);
+    }
+    return st;
+  }
+  // Resolve a worklet sample to the device's integer sample form
+  // (cached per file per module). 16-bit sources convert exactly
+  // (float = int16 / 32768); other bit depths are converted too —
+  // the device itself then plays silence for them, as the genuine
+  // getSample only handles 16-bit data.
+  sppSample(entry, file) {
+    let ds = entry.sampleCache.get(file);
+    if (ds) return ds;
+    const s = this.samples.get((file || '').toLowerCase());
+    if (!s) return null;
+    const frames = s.ch0.length;
+    const chs = s.chs ?? ((s.ch1 && s.ch1 !== s.ch0) ? 2 : 1);
+    const data = new Int16Array(frames * (chs === 2 ? 2 : 1));
+    const cv = (f) => Math.max(-32768, Math.min(32767, Math.round(f * 32768)));
+    if (chs === 2) {
+      for (let i = 0; i < frames; i++) { data[i * 2] = cv(s.ch0[i]); data[i * 2 + 1] = cv((s.ch1 || s.ch0)[i]); }
+    } else {
+      for (let i = 0; i < frames; i++) data[i] = cv(s.ch0[i]);
+    }
+    ds = {
+      data, frames, bits: s.bits ?? 16, chs, rate: s.rate,
+      endPos: s.loop ? s.loop.end : frames,
+      loopPos: s.loop ? s.loop.start : frames,
+    };
+    entry.sampleCache.set(file, ds);
+    return ds;
+  }
+  dispatchSppcm(entry, op) {
+    const dev = entry.core;
+    const st = this.sppState(entry, op.ch);
+    const base = (op.ch - 1) * 16;
+    switch (op.type) {
+      case 'sppcmTone': { // changeTone: sample regs 0x03..0x08
+        const ds = this.sppSample(entry, op.file);
+        if (!ds) {
+          if (!this.missing.has(op.file)) { this.missing.add(op.file); this.port.postMessage({ type: 'missing', file: op.file }); }
+          return;
+        }
+        st.rate = ds.rate;
+        dev.setSampleData(op.ch - 1, ds);
+        dev.setRegister(base + 0x04, ds.endPos);
+        dev.setRegister(base + 0x05, ds.loopPos);
+        dev.setRegister(base + 0x07, ds.bits);
+        dev.setRegister(base + 0x08, ds.chs);
+        return;
+      }
+      case 'sppcmRate': // setToneNo: rate reg 0x0A
+        if (op.abs !== undefined) dev.setRegister(base + 0x0a, Math.trunc(op.abs));
+        else if (st.rate > 0) dev.setRegister(base + 0x0a, Math.trunc(st.rate * op.ratio));
+        return;
+      case 'sppcmVol': // setVolume / changePan bookkeeping
+        st.chanVol = op.chanVol; st.panL = op.panL; st.panR = op.panR;
+        if (!st.env) {
+          dev.setRegister(base + 0x01, op.volL);
+          dev.setRegister(base + 0x02, op.volR);
+          st.lastL = op.volL; st.lastR = op.volR;
+        }
+        return;
+      case 'sppcmKey':
+        if (op.on) {
+          if (st.env) { triggerPcmEnv(st.env); st.envKey = true; st.keyTrig = true; }
+          else dev.setRegister(base + 0x00, 1);
+        } else {
+          // offKey: with an envelope the device is NOT stopped —
+          // the envelope releases and the key-off write at envelope
+          // end is commented out in the genuine driver.
+          if (st.env) st.envKey = false;
+          else dev.setRegister(base + 0x00, 0);
+          this.sppcmRingUntil = Math.max(this.sppcmRingUntil || 0, this.frame + sampleRate * 2);
+        }
+        return;
+      case 'sppcmEnv': // setEnvelope
+        if (op.env) {
+          if (!st.env) st.env = createPcmEnv(op.env, op.envInt);
+          else {
+            st.env.ar = op.env[0] & 31; st.env.dr = op.env[1]; st.env.sl = op.env[2] & 15;
+            st.env.sr = op.env[3]; st.env.rr = op.env[4] & 15;
+            if (op.envInt !== undefined) st.env.interval = Math.max(1, op.envInt) / 1000;
+          }
+        } else st.env = null;
+        return;
+      case 'sppcmReg': // H (0x09 rate / 0x06 mask) and M (0x0B mode)
+        dev.setRegister(base + op.reg, op.data);
+        return;
+      case 'sppcmNoise': { // M3/4/5: generated noise table as sample data
+        const ds = sppcmNoiseSample(op.mode);
+        if (ds) {
+          st.rate = 0; // wavetable rate form (sppcmRate abs) applies
+          dev.setSampleData(op.ch - 1, ds);
+          dev.setRegister(base + 0x04, ds.frames);
+          dev.setRegister(base + 0x05, 0);
+          dev.setRegister(base + 0x07, 16);
+          dev.setRegister(base + 0x08, 2);
+        }
+        return;
+      }
+      case 'sppcmEf': // setEffect: regs 0x0C..0x0F
+        dev.setEffect(op.ch - 1, op.fact, op.kind, op.fbFact, op.fbTime);
+        this.sppcmRingUntil = Math.max(this.sppcmRingUntil || 0, this.frame + sampleRate * 2);
+        return;
+    }
+  }
+  // Advance the SPPCM envelope machines by one render segment and
+  // drive the device volume registers, as mdldrvSPPCM::pcmEnv
+  // does: on a trigger it issues the key-on register write itself;
+  // the volume registers carry trunc(panVol * trunc(envVol *
+  // chanVol / 127) / 127) (master volume 127 = unity).
+  stepSppcmEnvs(segLen) {
+    const dt = segLen / sampleRate;
+    for (const entry of this.cores.values()) {
+      if (entry.kind !== 'sppcm') continue;
+      const dev = entry.core;
+      for (const [ch, st] of entry.devState) {
+        if (!st.env) continue;
+        stepPcmEnv(st.env, st.envKey, dt);
+        const base = (ch - 1) * 16;
+        if (st.keyTrig) { dev.setRegister(base + 0x00, 1); st.keyTrig = false; }
+        const evInt = Math.trunc(st.env.vol * st.chanVol / 127);
+        const rl = Math.trunc(st.panL * evInt / 127);
+        const rr = Math.trunc(st.panR * evInt / 127);
+        if (rl !== st.lastL) { dev.setRegister(base + 0x01, rl); st.lastL = rl; }
+        if (rr !== st.lastR) { dev.setRegister(base + 0x02, rr); st.lastR = rr; }
+      }
+    }
   }
   renderVoices(outL, outR, frames) {
     const dt = 1 / sampleRate;
@@ -441,6 +669,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
         const segR = outR.subarray(rendered, rendered + segLen);
         // render into temp then copy (cores add into buffers)
         const tL = new Float32Array(segLen), tR = new Float32Array(segLen);
+        this.stepSppcmEnvs(segLen);
         for (const [mod, { core }] of this.cores) {
           if (!core) continue;
           const g = this.effGain(mod);
@@ -472,8 +701,9 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     }
     // The song ends only when EVERY channel has ended without
     // looping (the genuine end condition) and the last SPW voices
-    // have rung out.
-    if (!this.anyChannelActive() && this.voices.length === 0) {
+    // have rung out. SPPCM device tails (EF echoes / feedback)
+    // get the same grace via sppcmRingUntil (v30).
+    if (!this.anyChannelActive() && this.voices.length === 0 && this.frame >= (this.sppcmRingUntil || 0)) {
       this.playing = false;
       this.port.postMessage({ type: 'ended' });
     }

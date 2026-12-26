@@ -26,7 +26,7 @@
 // cannot be mapped are dropped, never guessed.
 //
 // Pure module (no DOM), so tools/verify-follow.mjs can drive it.
-import { APP_VERSION } from './version.js?v=v29';
+import { APP_VERSION } from './version.js?v=v30';
 
 export const FOLLOW_MODULE_VERSION = APP_VERSION;
 

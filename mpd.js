@@ -68,7 +68,11 @@ export function parseWavBytes(bytes) {
     ch0[f] = readSample(dataOff + f * frameLen);
     ch1[f] = fmt.channels > 1 ? readSample(dataOff + f * frameLen + bytesPerSample) : ch0[f];
   }
-  return { ch0, ch1, rate: fmt.rate, loop };
+  // bits/chs are additive (v30): the SPPCM device and the YM2610
+  // ADPCM conversion need the source format (the genuine device
+  // plays 16-bit data only; the ADPCM converter rejects non-16-bit
+  // input). Existing consumers ignore the extra fields.
+  return { ch0, ch1, rate: fmt.rate, loop, bits: fmt.bits, chs: fmt.channels };
 }
 
 export function decodeSampleFile(arrayBuffer, filename) {

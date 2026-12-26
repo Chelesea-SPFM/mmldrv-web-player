@@ -8,9 +8,10 @@
 // data is an ArrayBuffer (browser) or Buffer (Node) holding the raw
 // .wav / .mpd file bytes.
 
-import { compileMML } from './compiler.js?v=v29';
-import { buildSongOps } from './song-builder.js?v=v29';
-import { decodeSampleFile } from './mpd.js?v=v29';
+import { compileMML } from './compiler.js?v=v30';
+import { buildSongOps } from './song-builder.js?v=v30';
+import { decodeSampleFile } from './mpd.js?v=v30';
+import { convertSampleForAdpcm } from './adpcm.js?v=v30';
 
 // Compile + build. Throws on hard failures; soft problems are in
 // song.diagnostics (unsupported-command counts and notes).
@@ -69,6 +70,30 @@ export function resolveSamples(song, store) {
     } catch (e) {
       missing.push(file);
       status.push({ file, state: 'error', error: e.message });
+    }
+  }
+  // YM2610 (v30): samples referenced by a YM2610 module are
+  // converted to ADPCM at load, exactly as the genuine driver
+  // converts them in setPcmData — bank 1 entries to ADPCM-A
+  // (18500 Hz), bank 0 entries to ADPCM-B (32000 Hz). The
+  // payloads ride on the sample record (sampleData[file].adpcm =
+  // { a, b }) into the worklet's sample store. A sample the
+  // converter rejects (non-16-bit) gets a null payload and stays
+  // silent on the ADPCM channels, as on the genuine path.
+  const opnBModules = new Set(
+    Object.entries(song.modules)
+      .filter(([, chip]) => (chip || '').toUpperCase() === 'YM2610')
+      .map(([mod]) => mod));
+  if (opnBModules.size) {
+    for (const [mod, table] of Object.entries(song.pcm)) {
+      if (!opnBModules.has(mod)) continue;
+      for (const pcm of Object.values(table)) {
+        const s = sampleData[pcm.file];
+        if (!s) continue;
+        s.adpcm = s.adpcm || {};
+        if (pcm.bank === 1 && !('a' in s.adpcm)) s.adpcm.a = convertSampleForAdpcm(s, 18500);
+        if ((pcm.bank ?? 0) === 0 && !('b' in s.adpcm)) s.adpcm.b = convertSampleForAdpcm(s, 32000);
+      }
     }
   }
   return { sampleData, missing, status };
@@ -144,6 +169,10 @@ export function workletChannels(song, built, { loops = true } = {}) {
 export function workletSamples(sampleData) {
   const samples = {};
   for (const [file, s] of Object.entries(sampleData))
-    samples[file] = { ch0: s.ch0, ch1: s.ch1, rate: s.rate, loop: s.loop };
+    samples[file] = {
+      ch0: s.ch0, ch1: s.ch1, rate: s.rate, loop: s.loop,
+      bits: s.bits, chs: s.chs, // SPPCM device / ADPCM conversion (v30)
+      adpcm: s.adpcm, // YM2610 payloads, attached by resolveSamples (v30)
+    };
   return samples;
 }

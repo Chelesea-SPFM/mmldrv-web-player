@@ -14,23 +14,23 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v29';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v29';
-import { highlightText, markSelection } from './editor-highlight.js?v=v29';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v29';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v29';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v29';
-import * as playerRemoteModule from './player-remote.js?v=v29';
-import { APP_VERSION } from './version.js?v=v29';
-import { mixGainsFor } from './mix-gains.js?v=v29';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v29';
-import { encodeSjis } from './sjis-encode.js?v=v29';
-import { createStoreZip } from './zip-store.js?v=v29';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v29';
-import * as wavExportModule from './wav-export.js?v=v29';
-import * as videoExportModule from './video-export.js?v=v29';
-import * as followModule from './follow.js?v=v29';
-import * as editorHighlightModule from './editor-highlight.js?v=v29';
+import { tickToSec } from './compiler.js?v=v30';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v30';
+import { highlightText, markSelection } from './editor-highlight.js?v=v30';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v30';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v30';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v30';
+import * as playerRemoteModule from './player-remote.js?v=v30';
+import { APP_VERSION } from './version.js?v=v30';
+import { mixGainsFor } from './mix-gains.js?v=v30';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v30';
+import { encodeSjis } from './sjis-encode.js?v=v30';
+import { createStoreZip } from './zip-store.js?v=v30';
+import { loadSongGains, saveSongGains, parseSavedGains } from './gain-store.js?v=v30';
+import * as wavExportModule from './wav-export.js?v=v30';
+import * as videoExportModule from './video-export.js?v=v30';
+import * as followModule from './follow.js?v=v30';
+import * as editorHighlightModule from './editor-highlight.js?v=v30';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -168,7 +168,52 @@ function restoreUserGains(text, song, name, built) {
     Object.assign(userGainDb, r.gains);
     if (r.migrated) log('ℹ 保存済みモジュールバランスを新しい曲キーへ引き継ぎました');
   } catch { gainStoreKey = null; /* storage unavailable: start flat */ }
+  restoreUserBalances();
 }
+// ---------- FM/SSG balance (v30, YM2608 / YM2203 modules) ----------
+// userBalanceDb: module number -> balance in dB, + = SSG side,
+// - = FM side, range -24..+24 like the volume sliders. The centre
+// (0 dB) is the DEFAULT the user asked for: it reproduces the
+// pre-v30 sound exactly — the engine composes the slider as
+// fm = 10^(-p/40), ssg = 10^(+p/40) around the module's existing
+// staging (including HYDDRA's SSG trim), so at p = 0 both gains
+// are 1 and the render is bit-identical (fingerprint unchanged).
+// At the extremes each side moves ∓12 dB (a 24 dB FM:SSG ratio).
+// Saved per song under the gain-store stable key + ':fmssg', the
+// same mechanism as the volume sliders; the reset button returns
+// every balance to the centre together with the volumes.
+const userBalanceDb = {};
+function saveUserBalances() {
+  if (!gainStoreKey) return;
+  try { saveSongGains(localStorage, gainStoreKey + ':fmssg', userBalanceDb); }
+  catch { /* storage unavailable: session-only */ }
+}
+function restoreUserBalances() {
+  for (const k of Object.keys(userBalanceDb)) delete userBalanceDb[k];
+  if (!gainStoreKey) return;
+  try { Object.assign(userBalanceDb, parseSavedGains(localStorage.getItem(gainStoreKey + ':fmssg'))); }
+  catch { /* storage unavailable: start centred */ }
+}
+function balanceLin(mod) {
+  const p = userBalanceDb[mod] || 0;
+  return { fm: Math.pow(10, -p / 40), ssg: Math.pow(10, p / 40) };
+}
+function balancesForInit() {
+  const out = {};
+  if (!current) return out;
+  for (const m of current.built.modules) {
+    const b = balanceLin(m.module);
+    if (b.fm !== 1 || b.ssg !== 1) out[m.module] = b;
+  }
+  return out;
+}
+function postModuleBalance(mod) {
+  if (node) { const b = balanceLin(mod); node.port.postMessage({ type: 'moduleBalance', module: mod, fm: b.fm, ssg: b.ssg }); }
+}
+function postAllModuleBalances() {
+  if (node && current) for (const m of current.built.modules) postModuleBalance(m.module);
+}
+const fmtBal = (p) => p === 0 ? '±0.0 dB' : p > 0 ? `SSG +${p.toFixed(1)} dB` : `FM +${(-p).toFixed(1)} dB`;
 const dbToLin = (dbv) => Math.pow(10, dbv / 20);
 const fmtDb = (dbv) => (dbv > 0 ? '+' : dbv < 0 ? '' : '±') + dbv.toFixed(1) + ' dB';
 // Mute / solo (v21, from the approved UI proposal): session-only
@@ -282,16 +327,48 @@ function renderModuleGains() {
     });
     moduleRows.set(m.module, { row, slider, val, meterFill, mBtn, sBtn });
     box.appendChild(row);
+    // FM/SSG balance row (v30): YM2608 / YM2203 modules only.
+    // Centre = the current sound (default); drag toward SSG or FM
+    // to rebalance the two sections (see userBalanceDb above).
+    if (m.chip === 'YM2608' || m.chip === 'YM2203') {
+      const brow = document.createElement('div');
+      brow.className = 'mgain mgbal';
+      const bname = document.createElement('span');
+      bname.className = 'mgain-name';
+      bname.textContent = 'FM/SSG';
+      const bslider = document.createElement('input');
+      bslider.type = 'range';
+      bslider.min = '-24'; bslider.max = '24'; bslider.step = '0.5';
+      bslider.value = String(userBalanceDb[m.module] || 0);
+      bslider.title = 'FMとSSGのバランス（中央＝現在の音）';
+      const bval = document.createElement('span');
+      bval.className = 'mgain-val';
+      bval.textContent = fmtBal(userBalanceDb[m.module] || 0);
+      const bbase = document.createElement('span');
+      bbase.className = 'mgain-base note';
+      bbase.textContent = 'FM寄り ← → SSG寄り';
+      brow.appendChild(bname); brow.appendChild(bslider); brow.appendChild(bval); brow.appendChild(bbase);
+      bslider.addEventListener('input', () => {
+        userBalanceDb[m.module] = parseFloat(bslider.value);
+        bval.textContent = fmtBal(userBalanceDb[m.module]);
+        saveUserBalances();
+        postModuleBalance(m.module); // live: reaches the core immediately
+      });
+      box.appendChild(brow);
+    }
   }
   refreshMixerStates();
 }
 wire('resetGains', 'click', () => {
   for (const k of Object.keys(userGainDb)) delete userGainDb[k];
+  for (const k of Object.keys(userBalanceDb)) delete userBalanceDb[k];
   moduleMute.clear();
   moduleSolo.clear();
   saveUserGains(); // forgets this song's saved balance too
+  saveUserBalances(); // FM/SSG balances return to the centre (default)
   renderModuleGains();
   postAllModuleGains();
+  postAllModuleBalances();
 });
 
 function log(msg) { $('log').textContent += msg + '\n'; $('log').scrollTop = 1e9; }
@@ -1723,6 +1800,13 @@ function loadMMLText(text, name, source) {
   restoreUserGains(text, compiled.song, name, compiled.built);
   moduleMute.clear(); // mute/solo are session state, reset per load
   moduleSolo.clear();
+  // Loading a different song while one is playing stops the old
+  // playback first (v30): the engine otherwise keeps sounding the
+  // previous song under the new song's name, and the following
+  // play press raced the stale engine state (user report,
+  // 2026-12-26). Pressing play then runs the full
+  // stop -> initialise -> load -> play sequence (startPlayback).
+  if (node && vis.playing) stopPlayback();
   current = {
     name, source,
     song: compiled.song, built: compiled.built,
@@ -1960,7 +2044,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v29');
+  await ctx.audioWorklet.addModule('worklet.js?v=v30');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1975,7 +2059,10 @@ async function ensureNode() {
   analyserNode.connect(ctx.destination);
   node.port.onmessage = (e) => {
     const d = e.data;
-    if (d.type === 'ready' && current) current.totalSec = d.totalSec;
+    if (d.type === 'ready') {
+      if (current) current.totalSec = d.totalSec;
+      if (readyWaiter) { const w = readyWaiter; readyWaiter = null; w(); }
+    }
     if (d.type === 'progress' && current) {
       const total = current.totalSec || tickToSec(current.song, current.built.totalTicks);
       const tick = secToTick(current.song, Math.min(d.sec, total));
@@ -2021,19 +2108,33 @@ async function ensureNode() {
 // WITHOUT a user gesture on this page, so the AudioContext can
 // stay 'suspended' (no sound) until the user clicks once on the
 // main page. That state is reported, never hidden.
+// Resolved by the worklet's 'ready' message (see the onmessage
+// handler in ensureNode). startPlayback waits for it so 'play' is
+// only ever posted to a fully-initialised engine (v30).
+let readyWaiter = null;
 async function startPlayback() {
   if (!current) return { ok: false, error: '曲が読み込まれていません' };
+  // User prescription (2026-12-26): pressing play ALWAYS runs
+  // stop -> initialise -> load -> play, in that order. The old
+  // flow posted 'init' and 'play' back-to-back; when a new MML
+  // was dropped in during playback, the 'play' could land on the
+  // previous song's still-ready engine (or an init still in
+  // flight), and the new song never sounded. Stopping first and
+  // waiting for the engine's 'ready' before posting 'play'
+  // removes the whole class.
+  stopPlayback();
   if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v29')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v30')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v29')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v30')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
+  const readyP = new Promise(res => { readyWaiter = res; });
   node.port.postMessage({
     type: 'init',
     modules: current.built.modules,
@@ -2048,7 +2149,13 @@ async function startPlayback() {
     fmCore: ($('fmcore') && $('fmcore').value) || 'fmgen',
     neutralMix: current.source !== 'preset',
     moduleGains: userGainsForInit(),
+    moduleBalances: balancesForInit(),
   });
+  // Wait until the engine reports 'ready' for THIS init (with a
+  // generous timeout so a dead engine degrades to the old
+  // pendingPlay behaviour instead of hanging the button forever).
+  await Promise.race([readyP, new Promise(res => setTimeout(res, 15000))]);
+  readyWaiter = null;
   node.port.postMessage({ type: 'play' });
   $('status').textContent = '再生中…';
   startVisuals();
@@ -2403,11 +2510,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v29')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v30')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v29')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v30')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }
@@ -2430,6 +2537,7 @@ function buildExportInit(loopsBool) {
     moduleGains: userGainsForInit(),
   };
 }
+    moduleBalances: balancesForInit(),
 async function exportWavFile() {
   if (exportingWav) return;
   if (!current) { log('⚠ 書き出す曲が読み込まれていません'); return; }

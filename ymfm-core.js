@@ -29,9 +29,9 @@
 // ymfm: Copyright (c) 2021 Aaron Giles, BSD 3-Clause (see
 // third_party/ymfm/LICENSE). Built from the official source by this
 // project with Emscripten (src/wasm/ymfm_wrapper.cpp).
-import { SSGCore } from './fm-core.js?v=v29';
-import { midiToKCKF } from './ym2151.js?v=v29';
-import { freqToFnum } from './ym2608.js?v=v29';
+import { SSGCore } from './fm-core.js?v=v30';
+import { midiToKCKF } from './ym2151.js?v=v30';
+import { freqToFnum } from './ym2608.js?v=v30';
 // The Emscripten glue is pulled in by STATIC import: AudioWorklet-
 // GlobalScope forbids import() (dynamic import), which the previous
 // loadYmfm() relied on -- in a real browser the ymfm core failed to
@@ -39,7 +39,7 @@ import { freqToFnum } from './ym2608.js?v=v29';
 // approximation core (2026-12-22, found by live-site testing; the
 // Node verification harness cannot detect this because import()
 // and fetch() exist there).
-import ymfmFactory from './ymfm.js?v=v29';
+import ymfmFactory from './ymfm.js?v=v30';
 
 // PITCH LFO (vib sidecar) support, round-2 diagnosis:
 // The MML L1 command (pitch LFO) is a driver-level effect: the JS core
@@ -237,6 +237,8 @@ export class YM2608YmfmCore extends KeyoffClockingCore {
   constructor(mod, ssgClock = 1996800, clock = 7987200) { // ssgClock: OPNA SSG = master/4 (round-2 fix)
     super();
     this.mod = mod;
+    this.clock = clock;
+    this._balFm = 1; this._balSsg = 1; // user FM/SSG balance (v30)
     this.h = mod._fn.c2608(clock);
     this.buf = new WasmBuf(mod);
     this.sampleRate = 44100;
@@ -275,11 +277,12 @@ export class YM2608YmfmCore extends KeyoffClockingCore {
     for (const [ch, off] of this._vib.advance(sec)) {
       const fnum = this._fnum[ch], block = this._block[ch];
       if (!fnum) continue;
-      const freq = fnum * 7987200 / (144 * Math.pow(2, 21 - block));
-      const nf = freqToFnum(freq * Math.pow(2, off / 12));
+      const freq = fnum * this.clock / (144 * Math.pow(2, 21 - block));
+      const nf = freqToFnum(freq * Math.pow(2, off / 12), this.clock);
       this._writeFnum(ch, nf.fnum, nf.block);
     }
   }
+  setFmSsgBalance(fm, ssg) { this._balFm = fm; this._balSsg = ssg; }
   _renderRaw(outL, outR, frames) {
     // FM via ymfm, chunked so the pitch LFO can rewrite FNUM en route.
     // GAIN: ymfm's OPNA output is 0.48-0.50x the level fmgen produces
@@ -296,7 +299,8 @@ export class YM2608YmfmCore extends KeyoffClockingCore {
       const cL = this._cL.subarray(0, n), cR = this._cR.subarray(0, n);
       cL.fill(0); cR.fill(0);
       this.buf.renderInto((pL, pR, nn, sr) => this.mod._fn.r2608(this.h, pL, pR, nn, sr), cL, cR, n, this.sampleRate);
-      for (let f = 0; f < n; f++) { outL[done + f] += cL[f] * 2; outR[done + f] += cR[f] * 2; }
+      const fk = 2 * this._balFm;
+      for (let f = 0; f < n; f++) { outL[done + f] += cL[f] * fk; outR[done + f] += cR[f] * fk; }
       done += n;
       this._vibAdvance(n / this.sampleRate); // every chunk incl. the last: LFO time must track rendered time 1:1 (2026-12-21 vibrato-delay fix)
     }
@@ -306,6 +310,7 @@ export class YM2608YmfmCore extends KeyoffClockingCore {
     sL.fill(0); sR.fill(0);
     this.ssg.sampleRate = this.sampleRate;
     this.ssg.render(sL, sR, frames);
-    for (let f = 0; f < frames; f++) { outL[f] += sL[f] * 0.7; outR[f] += sR[f] * 0.7; }
+    const sk = 0.7 * this._balSsg;
+    for (let f = 0; f < frames; f++) { outL[f] += sL[f] * sk; outR[f] += sR[f] * sk; }
   }
 }

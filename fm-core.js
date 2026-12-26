@@ -348,12 +348,16 @@ export class SSGCore {
 
 // ---------------- YM2608 ----------------
 export class YM2608Core extends FMCoreBase {
-  constructor(ssgClock) {
+  constructor(ssgClock, clock = 7987200) {
     super(6);
     this.fnum = new Array(6).fill(0); this.block = new Array(6).fill(4);
     this.ssg = new SSGCore(ssgClock);
     this.keyCode = [0, 1, 2, 4, 5, 6];
+    this.clock = clock; // chip clock (YM2203 runs this core at 7159090 via the OPNA layout)
+    this._balFm = 1; this._balSsg = 1; // user FM/SSG balance (v30)
+    this._fL = new Float32Array(0); this._fR = new Float32Array(0);
   }
+  setFmSsgBalance(fm, ssg) { this._balFm = fm; this._balSsg = ssg; }
   write(addr, data) {
     if (addr === 0x28) {
       const code = data & 7, mask = (data >> 4) & 0xF;
@@ -395,14 +399,22 @@ export class YM2608Core extends FMCoreBase {
     }
   }
   freqOf(ci) {
-    const clock = 7987200;
-    return this.fnum[ci] * clock / (144 * Math.pow(2, 21 - this.block[ci]));
+    return this.fnum[ci] * this.clock / (144 * Math.pow(2, 21 - this.block[ci]));
   }
   render(outL, outR, frames) {
-    this.renderFM(outL, outR, frames, (ci) => this.freqOf(ci));
+    if (this._balFm === 1) {
+      this.renderFM(outL, outR, frames, (ci) => this.freqOf(ci));
+    } else {
+      if (this._fL.length < frames) { this._fL = new Float32Array(frames); this._fR = new Float32Array(frames); }
+      const fL = this._fL.subarray(0, frames), fR = this._fR.subarray(0, frames);
+      fL.fill(0); fR.fill(0);
+      this.renderFM(fL, fR, frames, (ci) => this.freqOf(ci));
+      for (let f = 0; f < frames; f++) { outL[f] += fL[f] * this._balFm; outR[f] += fR[f] * this._balFm; }
+    }
     const sL = new Float32Array(frames), sR = new Float32Array(frames);
     this.ssg.sampleRate = this.sampleRate;
     this.ssg.render(sL, sR, frames);
-    for (let f = 0; f < frames; f++) { outL[f] += sL[f] * 0.7; outR[f] += sR[f] * 0.7; }
+    const sk = 0.7 * this._balSsg;
+    for (let f = 0; f < frames; f++) { outL[f] += sL[f] * sk; outR[f] += sR[f] * sk; }
   }
 }

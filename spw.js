@@ -7,11 +7,18 @@
 // Samples whose data could not be decoded (.mpd, pending research) are
 // flagged at build time by the app, not here.
 
-import { glideSteps, pitchEvents, tremoloSteps } from './ym2151.js?v=v29';
+import { glideSteps, pitchEvents, tremoloSteps } from './ym2151.js?v=v30';
 
 export class SPWDriver {
   constructor(moduleNo) { this.module = moduleNo; }
   compileChannel(chan, song) {
+    // SPPCM-typed modules render through the faithful virtual
+    // device port (src/engine/sppcm-device.js) from v30 — see
+    // compileDeviceChannel below and docs/SPPCM_DEVICE.md. SPW
+    // modules keep the voice model in the rest of this method,
+    // byte-for-byte as verified through v29.
+    if ((song.modules[this.module] || '').toUpperCase() === 'SPPCM')
+      return this.compileDeviceChannel(chan, song);
     const ops = [];
     const pcmTable = song.pcm[this.module] || {};
     let masked = !!chan.maskedInit;
@@ -87,6 +94,124 @@ export class SPWDriver {
         const [gL, gR] = gainsFor(Math.max(0, Math.min(127, v127 + s.offset)));
         ops.push({ tick: ev.tick + s.dt, type: 'spwGain', ch: chan.ch, gainL: gL, gainR: gR });
       }
+    }
+    return ops;
+  }
+
+  // SPPCM device path (v30): note events -> register-level ops for
+  // the SPPCMDevice port, following mdldrvSPPCM.cpp exactly:
+  //   changeTone (@ change)  -> sample regs 0x03..0x08 (sppcmTone)
+  //   setToneNo (per note)    -> rate reg 0x0A = trunc(sampleRate *
+  //                              hz / baseHz) (sppcmRate, ratio form)
+  //   setVolume (per note)    -> vol regs 0x01/0x02 =
+  //                              trunc(panVol * vol * master / 127^2),
+  //                              master = 127 (sppcmVol, integers)
+  //   onKey / offKey          -> key reg 0x00 (sppcmKey); with an E
+  //                              envelope the key-on is issued by
+  //                              the envelope machine instead, and
+  //                              offKey writes nothing (adapter-side)
+  //   setEffect (EF)          -> regs 0x0C..0x0F (sppcmEf)
+  //   H / M commands          -> regs 0x09/0x06 and 0x0B (sppcmReg),
+  //                              modes 3-5 also swap in the generated
+  //                              noise table (sppcmNoise)
+  // The @ wavetable synthesis path (tone defs as 32-sample tables)
+  // stays unimplemented, as before v30 (docs/SPPCM_DEVICE.md).
+  compileDeviceChannel(chan, song) {
+    const ops = [];
+    const pcmTable = song.pcm[this.module] || {};
+    let masked = !!chan.maskedInit;
+    const ends = new Map();
+    {
+      const notes = chan.events.filter(e => e.type === 'note');
+      notes.forEach((n, k) => ends.set(n, k + 1 < notes.length ? notes[k + 1].tick : (chan.totalTicks ?? n.tick + n.dur)));
+    }
+    let curNum = undefined; // last tone number sent to the device
+    let lastEnvKey = undefined;
+    let curMode = 0; // M command state (wavetable branches in setToneNo)
+    const panVolsFor = (ev) => {
+      if (ev.panLR) return [ev.panLR[0], ev.panLR[1]];
+      if (ev.pan === 1) return [127, 0];
+      if (ev.pan === 2) return [0, 127];
+      return [127, 127];
+    };
+    const volOp = (tick, ev, v127) => {
+      const [pl, pr] = panVolsFor(ev);
+      ops.push({
+        tick, type: 'sppcmVol', ch: chan.ch,
+        volL: Math.trunc(pl * v127 / 127), volR: Math.trunc(pr * v127 / 127),
+        chanVol: v127, panL: pl, panR: pr,
+      });
+    };
+    for (const ev of chan.events) {
+      if (ev.type === 'mask') { masked = !!ev.value; continue; }
+      if (ev.type === 'ef') {
+        ops.push({
+          tick: ev.tick, type: 'sppcmEf', ch: chan.ch,
+          fact: ev.reverb, kind: ev.pattern, fbFact: ev.echo, fbTime: ev.echoTime,
+        });
+        continue;
+      }
+      if (ev.type === 'pcmHz') {
+        ops.push({ tick: ev.tick, type: 'sppcmReg', ch: chan.ch, reg: 0x09, data: ev.hz | 0 });
+        if (ev.bit !== null && ev.bit !== undefined)
+          ops.push({ tick: ev.tick, type: 'sppcmReg', ch: chan.ch, reg: 0x06, data: (0xFFFFFFFF << (16 - ev.bit)) | 0 });
+        continue;
+      }
+      if (ev.type === 'mode') {
+        curMode = ev.value;
+        ops.push({ tick: ev.tick, type: 'sppcmReg', ch: chan.ch, reg: 0x0b, data: ev.value === 1 ? 1 : 0 });
+        if (ev.value >= 3 && ev.value <= 5)
+          ops.push({ tick: ev.tick, type: 'sppcmNoise', ch: chan.ch, mode: ev.value });
+        continue;
+      }
+      if (ev.type !== 'note') continue;
+      if (masked) continue;
+      const noteLen = Math.max(0, (ends.get(ev) ?? ev.tick) - ev.tick);
+      const num = ev.tone;
+      if (num === null || num === undefined) continue;
+      const pcm = pcmTable[num];
+      if (!pcm) { ops.push({ tick: ev.tick, type: 'missingSample', ch: chan.ch, num }); continue; }
+      const v127 = ev.vStep !== null && ev.vStep !== undefined ? Math.trunc(ev.vStep * 127 / 15) : (ev.vol127 ?? 127);
+      const detuneFactor = Math.pow(2, ev.detune / 64 / 12);
+      const rateFor = (midiFloat) => Math.pow(2, (midiFloat - pcm.baseMidi) / 12) * detuneFactor;
+      // Noise modes (M3-5): the channel's data is a generated
+      // 32-step-cycle table and setToneNo's wavetable branches all
+      // reduce to dSample = trunc(32 * hz) — the rate op carries
+      // the absolute device rate instead of a sample ratio.
+      const hzFor = (midiFloat) => 32.70 * Math.pow(2, (midiFloat - 24) / 12) * detuneFactor;
+      const rateOp = (tick, midiFloat) => curMode >= 3 && curMode <= 5
+        ? { tick, type: 'sppcmRate', ch: chan.ch, abs: Math.trunc(32 * hzFor(midiFloat)) }
+        : { tick, type: 'sppcmRate', ch: chan.ch, ratio: rateFor(midiFloat) };
+      const gliding = ev.glideFrom !== null && ev.glideFrom !== undefined;
+      const pe = gliding ? null : pitchEvents(ev, noteLen);
+      // E envelope state change (setEnvelope): emitted on change,
+      // before the note's key-on, like the genuine command stream.
+      const envNow = ev.env && ev.env.some(v => v !== 0) ? ev.env : null;
+      const envKey = envNow ? envNow.join(',') + '|' + (ev.envInt ?? '') : '';
+      if (envKey !== lastEnvKey) {
+        lastEnvKey = envKey;
+        const op = { tick: ev.tick, type: 'sppcmEnv', ch: chan.ch, env: envNow };
+        if (envNow && ev.envInt !== undefined) op.envInt = ev.envInt;
+        ops.push(op);
+      }
+      if (num !== curNum) {
+        curNum = num;
+        ops.push({ tick: ev.tick, type: 'sppcmTone', ch: chan.ch, num, file: pcm.file });
+      }
+      ops.push(rateOp(ev.tick, gliding ? ev.glideFrom : (pe ? pe.start64 / 64 : ev.midi)));
+      volOp(ev.tick, ev, v127);
+      ops.push({ tick: ev.tick, type: 'sppcmKey', ch: chan.ch, on: true });
+      if (gliding) {
+        const gs = glideSteps(ev);
+        for (const s of gs.steps)
+          ops.push(rateOp(ev.tick + gs.delay + s.dt, s.tone64 / 64));
+      }
+      if (pe) for (const s of pe.steps)
+        ops.push(rateOp(ev.tick + s.dt, s.tone64 / 64));
+      const trem = tremoloSteps(ev, noteLen);
+      if (trem) for (const s of trem)
+        volOp(ev.tick + s.dt, ev, Math.max(0, Math.min(127, v127 + s.offset)));
+      ops.push({ tick: ev.tick + Math.round(ev.gate), type: 'sppcmKey', ch: chan.ch, on: false });
     }
     return ops;
   }

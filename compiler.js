@@ -79,15 +79,15 @@ export const MODULE_TYPES = {
   OPL2:    { canonical: 'YM3812',  driver: null,     genuine: 'SC2_TYPE_YM3812',  channels: 11 },
   YM2413:  { canonical: 'YM2413',  driver: null,     genuine: 'SC2_TYPE_YM2413',  channels: 11 },
   OPLL:    { canonical: 'YM2413',  driver: null,     genuine: 'SC2_TYPE_YM2413',  channels: 11 },
-  YM2203:  { canonical: 'YM2203',  driver: null,     genuine: 'SC2_TYPE_YM2203',  channels: 6 },
-  OPN:     { canonical: 'YM2203',  driver: null,     genuine: 'SC2_TYPE_YM2203',  channels: 6 },
+  YM2203:  { canonical: 'YM2203',  driver: 'YM2203', genuine: 'SC2_TYPE_YM2203',  channels: 6 },
+  OPN:     { canonical: 'YM2203',  driver: 'YM2203', genuine: 'SC2_TYPE_YM2203',  channels: 6 },
   YM2612:  { canonical: 'YM2612',  driver: null,     genuine: 'SC2_TYPE_YM2612',  channels: 13 },
   OPN2:    { canonical: 'YM2612',  driver: null,     genuine: 'SC2_TYPE_YM2612',  channels: 13 },
   SN76489: { canonical: 'SN76489', driver: null,     genuine: 'SC2_TYPE_SN76489', channels: 4 },
   DCSG:    { canonical: 'SN76489', driver: null,     genuine: 'SC2_TYPE_SN76489', channels: 4 },
   Y8950:   { canonical: 'Y8950',   driver: null,     genuine: 'SC2_TYPE_Y8950',   channels: 12 },
-  YM2610:  { canonical: 'YM2610',  driver: null,     genuine: 'SC2_TYPE_YM2610',  channels: 16 },
-  OPNB:    { canonical: 'YM2610',  driver: null,     genuine: 'SC2_TYPE_YM2610',  channels: 16 },
+  YM2610:  { canonical: 'YM2610',  driver: 'YM2610', genuine: 'SC2_TYPE_YM2610',  channels: 16 },
+  OPNB:    { canonical: 'YM2610',  driver: 'YM2610', genuine: 'SC2_TYPE_YM2610',  channels: 16 },
   '8253':  { canonical: '8253',    driver: null,     genuine: 'SC2_TYPE_8253',    channels: 3 },
   YMF825:  { canonical: 'YMF825',  driver: null,     genuine: 'SC2_TYPE_YMF825',  channels: 16 },
   YMF262:  { canonical: 'YMF262',  driver: null,     genuine: 'SC2_TYPE_YMF262',  channels: 20 },
@@ -505,7 +505,21 @@ export function compileMML(text) {
       if (bm) baseMidi = (+bm[1] + 1) * 12 + SEMI[bm[2].toLowerCase()] + (bm[3] === '+' ? 1 : bm[3] === '-' ? -1 : 0);
       else if (/^\d+$/.test(b)) baseMidi = parseInt(b, 10) / 64 + 24; // spec formula
       const file = m[5].trim().replace(/[¥\\]/g, '/').split('/').pop();
-      (song.pcm[mod] ||= {})[num] = { baseMidi, file };
+      // 4th field (m[4]): PCM_BANK (sounddata.cpp addPcmFile's
+      // iBank). Dropped before v30; YM2610 routes bank 1 samples
+      // to ADPCM-A and bank 0 to ADPCM-B, so it is kept now.
+      // Drivers that don't route by bank ignore it. The bank is
+      // attached NON-ENUMERABLY (same pattern as srcStart/srcEnd
+      // above): compile-output JSON fingerprints and deep-equal
+      // checks keep seeing the pre-v30 entry shape, while point
+      // reads (pcm.bank) work normally at build time.
+      const bankRaw = parseInt(m[4].trim(), 10);
+      const entry = { baseMidi, file };
+      Object.defineProperty(entry, 'bank', {
+        value: Number.isFinite(bankRaw) ? bankRaw : 0,
+        writable: true, enumerable: false, configurable: true,
+      });
+      (song.pcm[mod] ||= {})[num] = entry;
       continue;
     }
     if (/^import\s+/i.test(s)) { song.diagnostics.notes.push('import not resolved: ' + s); continue; }
@@ -1363,8 +1377,27 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
       if (n !== null) events.push({ type: 'mask', tick: st.tick, value: n ? 1 : 0 });
       continue;
     }
-    if (c === 'M') { i++; readNum(false); diag('modeChange'); continue; } // SPPCM wavetable mode: a separate synthesis subsystem (docs/COMMAND_AUDIT.md)
-    if (c === 'H') { i++; skipParams(); diag('H'); continue; } // SPPCM chip-internal rate/bit registers: chip semantics are outside the supplied source (docs/COMMAND_AUDIT.md)
+    if (c === 'M') { // M n: SPPCM mode (MdlDrvSPPCM::setMode)
+      i++; const n = readNum(false);
+      // v30: the SPPCM virtual device source (sppcm.cpp, supplied
+      // 2026-12-26) defines what the mode register does, so this is
+      // now an event the SPPCM driver consumes (register 0x0B, plus
+      // the generated noise tables for modes 3-5). The wavetable
+      // (@ tone) synthesis path stays unimplemented — see
+      // docs/SPPCM_DEVICE.md. Other chips' setMode is a base-class
+      // no-op, so no diagnostic anywhere.
+      if (n !== null) events.push({ type: 'mode', tick: st.tick, value: n });
+      continue;
+    }
+    if (c === 'H') { // H hz[,bit]: SPPCM PCM rate / synthesize bit
+      i++; const params = readParams();
+      // v30: PCM_HZ -> SPPCM setPcmRate (register 0x09) and
+      // setSynthesizeBit (register 0x06 mask) are defined by the
+      // supplied device source (docs/SPPCM_DEVICE.md); the SPPCM
+      // driver consumes this event. No-op on every other chip.
+      events.push({ type: 'pcmHz', tick: st.tick, hz: params[0] ?? 0, bit: params.length > 1 ? params[1] : null });
+      continue;
+    }
     if (c === 'S') { // S n,n,n,n: sound-effect mode (SEMODE, YM2608)
       i++; const params = readParams();
       events.push({ type: 'seMode', tick: st.tick, params: [params[0] ?? 0, params[1] ?? 0, params[2] ?? 0, params[3] ?? 0] });

@@ -47,9 +47,9 @@
 // Before this wiring, setVib() here just counted and dropped every
 // call, so all vibrato disappeared from the fmgen renders (HYDDRA
 // uses L1 on its main FM parts, VALKEN too).
-import { SSGCore, ENV_PARAM32, ENV_PARAM15 } from './fm-core.js?v=v29';
-import { midiToKCKF } from './ym2151.js?v=v29';
-import { freqToFnum } from './ym2608.js?v=v29';
+import { SSGCore, ENV_PARAM32, ENV_PARAM15 } from './fm-core.js?v=v30';
+import { midiToKCKF } from './ym2151.js?v=v30';
+import { freqToFnum } from './ym2608.js?v=v30';
 // The Emscripten glue is pulled in by STATIC import: AudioWorklet-
 // GlobalScope forbids import() (dynamic import), which the previous
 // loadFmgen() relied on -- in a real browser both WASM cores failed
@@ -57,7 +57,7 @@ import { freqToFnum } from './ym2608.js?v=v29';
 // JS approximation core (2026-12-22, found by live-site testing;
 // the Node verification harness cannot detect this because import()
 // and fetch() exist there).
-import fmgenFactory from './fmgen.js?v=v29';
+import fmgenFactory from './fmgen.js?v=v30';
 
 const VIB_CHUNK = 256;
 const KC_CODE_TO_SEMI = [1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11, 12, 13]; // inverse of driver KC table
@@ -165,6 +165,7 @@ export class FmgenSsgFacade {
     // channels (its regs[0x07] starts 0 and mode gates the noise).
     // In register terms that is tone enabled / noise disabled.
     this.mixer = 0x38;
+    this._misc = {}; // last values of 0x06 / 0x0B-0x0D (cloneInto)
     this._write(0x07, this.mixer);
   }
   setChannelMode(ch, mode) {
@@ -206,7 +207,28 @@ export class FmgenSsgFacade {
       this._write(addr, data);
       return;
     }
+    this._misc[addr] = data; // shadowed for cloneInto (SSG twin sync)
     this._write(addr, data); // 0x06 noise period, 0x0B-0x0D HW envelope
+  }
+  // Copy the full SSG state into another facade (v30): used when
+  // the SSG-only twin instance is created after writes already
+  // flowed (a first mid-song FM/SSG balance change), so the twin
+  // renders the same SSG the main instance does.
+  cloneInto(other) {
+    other.mixer = this.mixer;
+    other.modes = [...this.modes];
+    other._write(0x07, this.mixer);
+    for (const a of [0x06, 0x0B, 0x0C, 0x0D])
+      if (a in this._misc) other._write(a, this._misc[a]);
+    for (let ch = 0; ch < 3; ch++) {
+      other.baseTp[ch] = this.baseTp[ch];
+      other.vib[ch] = this.vib[ch] ? { ...this.vib[ch] } : null;
+      other.env[ch] = this.env[ch]
+        ? Object.assign(Object.create(SsgEnvMachine.prototype), this.env[ch]) : null;
+      other._volShadow[ch] = this._volShadow[ch];
+      if (!this.env[ch] && this._volShadow[ch] >= 0) other._write(0x08 + ch, this._volShadow[ch]);
+      other._writePeriod(ch, other._effTp(ch), true);
+    }
   }
   _effTp(ch) {
     const v = this.vib[ch];
@@ -370,6 +392,7 @@ export class YM2608FmgenCore {
     // the user-approved HYDDRA SSG -2 dB (mix-gains.js
     // MIX_SSG_TRIM_DB); VALKEN keeps trim 1. Set before playback.
     this._ssgTrim = 1;
+    this._balFm = 1; this._balSsg = 1; // user FM/SSG balance (v30, setFmSsgBalance)
     this._h2 = null; this._buf2 = null; this._ssgFm2 = null; this._ssgBoth = null;
     this._xL = null; this._xR = null;
     // SSG source: 'fmgen' (default) = fmgen's internal PSG via the
@@ -390,23 +413,11 @@ export class YM2608FmgenCore {
   set ssgTrim(v) {
     const t = (typeof v === 'number' && v > 0) ? v : 1;
     this._ssgTrim = t;
-    if (t !== 1 && this._ssgMode === 'fmgen' && !this._h2) {
-      this._h2 = this.mod._fn.c2608(this._clock);
-      if (!this._h2) throw new Error('fmgen: OPNA Init failed (SSG trim instance)');
-      this._buf2 = new WasmBuf(this.mod);
-      this._ssgFm2 = new FmgenSsgFacade((addr, data) => this.mod._fn.w2608(this._h2, addr, data));
-      this._xL = new Float32Array(CHUNK); this._xR = new Float32Array(CHUNK);
-      const f1 = this._ssgFm, f2 = this._ssgFm2;
-      this._ssgBoth = {
-        setSoftEnv: (ch, env, vol127, gateSec, intervalTicks) => { f1.setSoftEnv(ch, env, vol127, gateSec, intervalTicks); f2.setSoftEnv(ch, env, vol127, gateSec, intervalTicks); },
-        setChannelMode: (ch, mode) => { f1.setChannelMode(ch, mode); f2.setChannelMode(ch, mode); },
-        setVib: (ch, d, r, dl, rs) => { f1.setVib(ch, d, r, dl, rs); f2.setVib(ch, d, r, dl, rs); },
-      };
-      Object.defineProperty(this._ssgBoth, 'sampleRate', {
-        get: () => f1.sampleRate,
-        set: (val) => { f1.sampleRate = val; f2.sampleRate = val; },
-      });
-    }
+    // Twin creation itself lives in _ensureTwin (v30); the trim
+    // needs it whenever the composed SSG coefficient differs from
+    // the FM coefficient (with balance 1/1: exactly t !== 1, the
+    // pre-v30 condition).
+    if (this._ssgMode === 'fmgen' && t * this._balSsg - this._balFm !== 0) this._ensureTwin();
   }
   get ssg() { return this._ssgMode === 'fmgen' ? (this._ssgBoth || this._ssgFm) : this._ssgJs; }
   write(addr, data) {
@@ -440,32 +451,89 @@ export class YM2608FmgenCore {
     for (const [ch, off] of this._vib.advance(sec)) {
       const fnum = this._fnum[ch], block = this._block[ch];
       if (!fnum) continue;
-      const freq = fnum * 7987200 / (144 * Math.pow(2, 21 - block));
-      const nf = freqToFnum(freq * Math.pow(2, off / 12));
+      const freq = fnum * this._clock / (144 * Math.pow(2, 21 - block));
+      const nf = freqToFnum(freq * Math.pow(2, off / 12), this._clock);
       this._writeFnum(ch, nf.fnum, nf.block);
     }
+  }
+  // User FM/SSG balance (v30): linear gains applied around the
+  // staging trim — the effective SSG gain is ssgTrim * ssg and the
+  // FM gain is fm, so (1, 1) reproduces the pre-v30 mix exactly
+  // (including HYDDRA's trim-only path). In ssgMode 'fmgen' the
+  // output is fm*full + (ssgTrim*ssg - fm)*ssgOnly, which needs
+  // the SSG-only twin instance whenever the second coefficient is
+  // non-zero; _ensureTwin creates it on demand.
+  setFmSsgBalance(fm, ssg) {
+    this._balFm = fm; this._balSsg = ssg;
+    if (this._ssgMode === 'fmgen' && this._ssgTrim * ssg - fm !== 0) this._ensureTwin();
+  }
+  _ensureTwin() {
+    if (this._h2 || this._ssgMode !== 'fmgen') return;
+    this._h2 = this.mod._fn.c2608(this._clock);
+    if (!this._h2) throw new Error('fmgen: OPNA Init failed (SSG twin instance)');
+    this._buf2 = new WasmBuf(this.mod);
+    this._ssgFm2 = new FmgenSsgFacade((addr, data) => this.mod._fn.w2608(this._h2, addr, data));
+    this._xL = new Float32Array(CHUNK); this._xR = new Float32Array(CHUNK);
+    const f1 = this._ssgFm, f2 = this._ssgFm2;
+    this._ssgBoth = {
+      setSoftEnv: (ch, env, vol127, gateSec, intervalTicks) => { f1.setSoftEnv(ch, env, vol127, gateSec, intervalTicks); f2.setSoftEnv(ch, env, vol127, gateSec, intervalTicks); },
+      setChannelMode: (ch, mode) => { f1.setChannelMode(ch, mode); f2.setChannelMode(ch, mode); },
+      setVib: (ch, d, r, dl, rs) => { f1.setVib(ch, d, r, dl, rs); f2.setVib(ch, d, r, dl, rs); },
+    };
+    Object.defineProperty(this._ssgBoth, 'sampleRate', {
+      get: () => f1.sampleRate,
+      set: (val) => { f1.sampleRate = val; f2.sampleRate = val; },
+    });
+    // The twin must hold the SSG state written SO FAR (a balance
+    // change can arrive mid-song): clone the main facade's state
+    // (periods, mixer, volumes, envelope/vibrato machines).
+    if (this._ssgFm) this._ssgFm.cloneInto(this._ssgFm2);
   }
   render(outL, outR, frames) {
     // FM via fmgen, chunked so the pitch LFO can rewrite FNUM en route.
     // In ssgMode 'fmgen' the SSG sounds inside the same chip render;
     // the facade's envelope/vibrato register rewrites advance on the
     // same chunk cadence as the FM LFO.
+    const fmU = this._balFm ?? 1;
+    const ssgTot = this._ssgTrim * (this._balSsg ?? 1);
     let done = 0;
     while (done < frames) {
       const n = Math.min(VIB_CHUNK, frames - done);
-      this.buf.renderInto((pL, pR, nn, sr) => this.mod._fn.r2608(this.h, pL, pR, nn, sr),
-        outL.subarray(done, done + n), outR.subarray(done, done + n), n, this.sampleRate);
       const sec = n / this.sampleRate;
-      if (this._h2) {
-        // SSG-only twin instance: same chunk size/cadence, facade
-        // advanced with the same sec, then out += (trim-1) * ssg.
-        const xL = this._xL.subarray(0, n), xR = this._xR.subarray(0, n);
-        xL.fill(0); xR.fill(0);
-        this._buf2.renderInto((pL, pR, nn, sr) => this.mod._fn.r2608(this._h2, pL, pR, nn, sr),
-          xL, xR, n, this.sampleRate);
-        this._ssgFm2.advance(sec);
-        const k = this._ssgTrim - 1;
-        for (let f = 0; f < n; f++) { outL[done + f] += k * xL[f]; outR[done + f] += k * xR[f]; }
+      if (fmU === 1) {
+        this.buf.renderInto((pL, pR, nn, sr) => this.mod._fn.r2608(this.h, pL, pR, nn, sr),
+          outL.subarray(done, done + n), outR.subarray(done, done + n), n, this.sampleRate);
+        if (this._h2) {
+          // SSG-only twin instance: same chunk size/cadence, facade
+          // advanced with the same sec, then out += (ssgTot-1) * ssg.
+          const xL = this._xL.subarray(0, n), xR = this._xR.subarray(0, n);
+          xL.fill(0); xR.fill(0);
+          this._buf2.renderInto((pL, pR, nn, sr) => this.mod._fn.r2608(this._h2, pL, pR, nn, sr),
+            xL, xR, n, this.sampleRate);
+          this._ssgFm2.advance(sec);
+          const k = ssgTot - 1;
+          for (let f = 0; f < n; f++) { outL[done + f] += k * xL[f]; outR[done + f] += k * xR[f]; }
+        }
+      } else {
+        // fmU != 1: render the full mix into scratch, scale, and
+        // add the twin's SSG-only contribution with the composed
+        // coefficient (ssgTot - fmU).
+        if (this._sL.length < n) { this._sL = new Float32Array(n); this._sR = new Float32Array(n); }
+        const fL = this._sL.subarray(0, n), fR = this._sR.subarray(0, n);
+        fL.fill(0); fR.fill(0);
+        this.buf.renderInto((pL, pR, nn, sr) => this.mod._fn.r2608(this.h, pL, pR, nn, sr),
+          fL, fR, n, this.sampleRate);
+        if (this._h2) {
+          const xL = this._xL.subarray(0, n), xR = this._xR.subarray(0, n);
+          xL.fill(0); xR.fill(0);
+          this._buf2.renderInto((pL, pR, nn, sr) => this.mod._fn.r2608(this._h2, pL, pR, nn, sr),
+            xL, xR, n, this.sampleRate);
+          this._ssgFm2.advance(sec);
+          const k = ssgTot - fmU;
+          for (let f = 0; f < n; f++) { outL[done + f] += fmU * fL[f] + k * xL[f]; outR[done + f] += fmU * fR[f] + k * xR[f]; }
+        } else {
+          for (let f = 0; f < n; f++) { outL[done + f] += fmU * fL[f]; outR[done + f] += fmU * fR[f]; }
+        }
       }
       done += n;
       this._vibAdvance(sec); // every chunk incl. the last: LFO time must track rendered time 1:1 (2026-12-21 vibrato-delay fix)
@@ -480,7 +548,7 @@ export class YM2608FmgenCore {
       sL.fill(0); sR.fill(0);
       this._ssgJs.sampleRate = this.sampleRate;
       this._ssgJs.render(sL, sR, frames);
-      const jk = 0.7 * this._ssgTrim;
+      const jk = 0.7 * ssgTot;
       for (let f = 0; f < frames; f++) { outL[f] += sL[f] * jk; outR[f] += sR[f] * jk; }
     }
   }

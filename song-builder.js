@@ -5,9 +5,10 @@
 // ops such as the YM2608 0x29 mode write). built.ops remains the
 // tick-sorted merge of everything, kept for the compile fingerprint
 // and offline tools.
-import { YM2151Driver, OPM_CLOCK } from './ym2151.js?v=v29';
-import { YM2608Driver } from './ym2608.js?v=v29';
-import { SPWDriver } from './spw.js?v=v29';
+import { YM2151Driver, OPM_CLOCK } from './ym2151.js?v=v30';
+import { YM2608Driver } from './ym2608.js?v=v30';
+import { YM2203Driver, YM2610Driver } from './opn-family.js?v=v30';
+import { SPWDriver } from './spw.js?v=v30';
 
 export function buildSongOps(song) {
   const modules = [];
@@ -37,6 +38,8 @@ export function buildSongOps(song) {
     let driver;
     if (chip === 'YM2151') driver = new YM2151Driver(ch.module, clockFor2151(ch.module));
     else if (chip === 'YM2608') driver = new YM2608Driver(ch.module);
+    else if (chip === 'YM2203') driver = new YM2203Driver(ch.module);
+    else if (chip === 'YM2610') driver = new YM2610Driver(ch.module);
     else if (chip === 'SPW' || chip === 'SPPCM') driver = new SPWDriver(ch.module);
     else {
       (song.diagnostics.unsupported['module:' + chip] ||= 0);
@@ -69,6 +72,15 @@ export function buildSongOps(song) {
     // core ignores 0x29, so this is safe for both cores.
     if (info.chip === 'YM2608') {
       const op = { tick: 0, module: +mod, chip: info.chip, addr: 0x29, data: 0x80 };
+      allOps.push(op);
+      setupOps.push(op);
+    }
+    // YM2610: ADPCM-A total level initialises to 63
+    // (MdlDrvYM2610::initialize writes 0x101 = 63 via
+    // setRhythmVolume(127)); the OPNBCore adapter defaults to 63
+    // as well, this write makes the stream self-describing.
+    if (info.chip === 'YM2610') {
+      const op = { tick: 0, module: +mod, chip: info.chip, addr: 0x101, data: 63 };
       allOps.push(op);
       setupOps.push(op);
     }

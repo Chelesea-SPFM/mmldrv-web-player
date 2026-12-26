@@ -323,7 +323,7 @@ ul.samples li{padding:2px 0}
 <span class="cdot" style="background:#ff5f57"></span><span class="cdot" style="background:#febc2e"></span><span class="cdot" style="background:#28c840"></span>
 <span class="cbrand"><b>MMLDRV</b> PLAYER — fmgen engine</span>
 </div>
-<div class="page-head"><h1>WEB版MMLDRV</h1><span class="cver" id="appVersion">v29</span><span class="page-sub">ブラウザで鳴らすMMLプレイヤー</span></div>
+<div class="page-head"><h1>WEB版MMLDRV</h1><span class="cver" id="appVersion">v30</span><span class="page-sub">ブラウザで鳴らすMMLプレイヤー</span></div>
 <div class="deck">
 <div class="deck-main">
 
@@ -374,7 +374,7 @@ ul.samples li{padding:2px 0}
 <button id="remoteLoad">読み込む</button>
 <button id="remotePlay">▶ 再生</button>
 <button id="remoteStop">■ 停止</button>
-<label class="vol">マスターボリューム <input type="range" id="popupVol" min="0" max="100" value="100"><span class="mgain-val" id="popupVolVal">100%</span></label>
+<label class="vol">マスターボリューム <input type="range" id="popupVol" min="0" max="100" value="50"><span class="mgain-val" id="popupVolVal">50%</span></label>
 <span id="remoteStatus" class="note">メイン画面へ接続中…</span>
 </div>
 <div class="row" style="margin-top:8px">
@@ -392,8 +392,8 @@ ul.samples li{padding:2px 0}
 <button id="stop">■</button>
 <div class="mgain master">
 <span class="mgain-name">MASTER</span>
-<input type="range" id="vol" min="0" max="100" value="100">
-<span class="mgain-val" id="volVal">100%</span>
+<input type="range" id="vol" min="0" max="100" value="50">
+<span class="mgain-val" id="volVal">50%</span>
 <span></span><span></span>
 <div class="mgain-meter"><i id="masterMeter"></i></div>
 </div>
@@ -421,7 +421,7 @@ ul.samples li{padding:2px 0}
 </div>
 <div class="row transport">
 <button id="ppPlay" disabled>▶</button><button id="ppStop" disabled>■</button>
-<label class="vol">マスターボリューム <input type="range" id="ppVol" min="0" max="100" value="100"><span class="mgain-val" id="ppVolVal">100%</span></label>
+<label class="vol">マスターボリューム <input type="range" id="ppVol" min="0" max="100" value="50"><span class="mgain-val" id="ppVolVal">50%</span></label>
 <span id="ppStatus" class="note">メイン画面へ接続中…</span>
 </div>
 <div class="mon-head"><span class="label">Channel Monitor — チャンネル発音モニター</span></div>
@@ -655,5 +655,5 @@ window.addEventListener('load', () => {
   }, 300);
 });
 </script>
-<script type="module" src="app.js?v=v29"></script>
+<script type="module" src="app.js?v=v30"></script>
 </body></html>
