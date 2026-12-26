@@ -14,23 +14,23 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v27';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v27';
-import { highlightText, markSelection } from './editor-highlight.js?v=v27';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v27';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v27';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v27';
-import * as playerRemoteModule from './player-remote.js?v=v27';
-import { APP_VERSION } from './version.js?v=v27';
-import { mixGainsFor } from './mix-gains.js?v=v27';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v27';
-import { encodeSjis } from './sjis-encode.js?v=v27';
-import { createStoreZip } from './zip-store.js?v=v27';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v27';
-import * as wavExportModule from './wav-export.js?v=v27';
-import * as videoExportModule from './video-export.js?v=v27';
-import * as followModule from './follow.js?v=v27';
-import * as editorHighlightModule from './editor-highlight.js?v=v27';
+import { tickToSec } from './compiler.js?v=v28';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v28';
+import { highlightText, markSelection } from './editor-highlight.js?v=v28';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v28';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v28';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v28';
+import * as playerRemoteModule from './player-remote.js?v=v28';
+import { APP_VERSION } from './version.js?v=v28';
+import { mixGainsFor } from './mix-gains.js?v=v28';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v28';
+import { encodeSjis } from './sjis-encode.js?v=v28';
+import { createStoreZip } from './zip-store.js?v=v28';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v28';
+import * as wavExportModule from './wav-export.js?v=v28';
+import * as videoExportModule from './video-export.js?v=v28';
+import * as followModule from './follow.js?v=v28';
+import * as editorHighlightModule from './editor-highlight.js?v=v28';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -1415,11 +1415,22 @@ try {
       // v27: the editor pop-out follows playback by listening to
       // the hub's player-protocol broadcasts (state + ticks). It
       // never sends on this channel beyond the protocol hello.
+      // v28 fix: createPlayerRemote has NO onTick callback — the
+      // protocol delivers BOTH message kinds to onState(state,
+      // kind), with kind 'state' | 'tick'. v27 passed an onTick
+      // property the remote silently ignored, so no tick ever
+      // reached onPopupFollowTick and the pop-out never followed
+      // at all (user report 2026-12-26); worse, every tick DID
+      // reach onPopupFollowState and overwrote popupFollowState
+      // with the tick payload (which has no song). Dispatch on
+      // kind here, exactly like the player pop-out does.
       followRemote = playerRemoteModule.createPlayerRemote({
         channel: pbc,
         clientId: `editor-follow:${Math.random().toString(36).slice(2)}`,
-        onState: onPopupFollowState,
-        onTick: onPopupFollowTick,
+        onState: (state, kind) => {
+          if (kind === 'tick') onPopupFollowTick(state);
+          else onPopupFollowState(state);
+        },
       });
       followRemote.requestState();
     }
@@ -1856,7 +1867,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v27');
+  await ctx.audioWorklet.addModule('worklet.js?v=v28');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1923,11 +1934,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v27')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v28')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v27')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v28')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -2250,11 +2261,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v27')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v28')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v27')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v28')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }

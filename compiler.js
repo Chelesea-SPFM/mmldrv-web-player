@@ -357,6 +357,12 @@ export function compileMML(text) {
   // land in diagnostics.lineIssues with their line numbers for the
   // editor UI. Neither changes what is compiled.
   let curLine = 0;
+  // Absolute offset of each line's first character (v27 position
+  // tracking; v28 also feeds compileChannel's same-line test for
+  // tie spans, so it lives outside the try, next to curLine).
+  // Boundaries mirror the rawLines split inside the try exactly.
+  const lineStarts = [0];
+  { const re = /\r\n|\r|\n/g; let mm; while ((mm = re.exec(text))) lineStarts.push(mm.index + mm[0].length); }
   try {
   // Line endings: the genuine parser (mmlparser.cpp) ends a line at
   // the CR / LF bytes and treats CRLF as ONE terminator (skipLine
@@ -367,10 +373,6 @@ export function compileMML(text) {
   // "NEL line terminator"), and after Shift_JIS decoding it never
   // surfaces as U+0085. See docs/WHITESPACE_AUDIT.md.
   const rawLines = text.split(/\r\n|\r|\n/);
-  // Absolute offset of each line's first character (v27 position
-  // tracking); boundaries mirror the split above exactly.
-  const lineStarts = [0];
-  { const re = /\r\n|\r|\n/g; let mm; while ((mm = re.exec(text))) lineStarts.push(mm.index + mm[0].length); }
   for (const rawLine of rawLines) {
     curLine++;
     const lineAbs = lineStarts[curLine - 1];
@@ -605,7 +607,7 @@ export function compileMML(text) {
         joinedOrigins = [];
         for (const p of ch.parts) joinedOrigins = joinedOrigins.concat(p.origins);
       }
-      evs = compileChannel(ch.parts.map(p => p.text).join(''), song, diag, chanType, joinedOrigins, macroOrigins); // channel stream is continuous across lines (ties can cross line breaks)
+      evs = compileChannel(ch.parts.map(p => p.text).join(''), song, diag, chanType, joinedOrigins, macroOrigins, lineStarts); // channel stream is continuous across lines (ties can cross line breaks)
     } catch (e) {
       // Token-level errors cannot be attributed to an exact line (the
       // stream is macro/loop-expanded), so use the channel's first
@@ -661,7 +663,7 @@ export function compileMML(text) {
   return song;
 }
 
-function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc = null) {
+function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc = null, srcLineStarts = null) {
   const events = [];
   const flags = song.flags || {};
   const st = {
@@ -741,14 +743,44 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
   }
   // The source span covered by working-string indices [a, b), or
   // null when none of them map back to the original text.
+  // v28: the span is the token's own run in the original text —
+  // origins advancing by exactly +1 per character. The parse range
+  // of a note also covers whitespace the parser skipped inside /
+  // after the token, and at an expansion seam (a loop pass
+  // boundary, a part join) that whitespace's origins can belong
+  // to a completely different source location: the last note
+  // before a loop escape in PONR picked up trailing spaces whose
+  // origins sat ~2,900 chars later, and its span stretched to
+  // cover everything in between (a second strand of the user's
+  // 「途中で追従がバグる」). A jump (or a synthetic -1) ends the
+  // run: what follows is not part of this token.
   const spanOf = (a, b) => {
     if (!o) return null;
     let st0 = -1, en0 = -1;
     for (let k = a; k < b && k < o.length; k++) {
-      if (o[k] >= 0) { if (st0 < 0) st0 = o[k]; en0 = o[k]; }
+      if (o[k] < 0) { if (st0 >= 0) break; continue; }
+      if (st0 < 0) { st0 = o[k]; en0 = o[k]; continue; }
+      if (o[k] !== en0 + 1) break;
+      en0 = o[k];
     }
     return st0 < 0 ? null : { start: st0, end: en0 + 1 };
   };
+  // v28: do two absolute offsets sit on the same line of the
+  // original text? A channel's parts are joined across the file's
+  // section blocks, so a tie chain can continue on the channel's
+  // next line many blocks later; a span stretched from the first
+  // segment to that segment would cover every unrelated line in
+  // between (exelica M3:3's tied c at tick 18392 spanned 4,116
+  // chars / 59 lines, and the follow highlight lit them all —
+  // the user's 「途中で追従がバグる」 report, 2026-12-26). Tie
+  // extension below therefore stops at the end of the line the
+  // chain started on. Without the line table, never extend.
+  const lineIdxOf = (off) => {
+    let lo = 0, hi = srcLineStarts.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (srcLineStarts[mid] <= off) lo = mid; else hi = mid - 1; }
+    return lo;
+  };
+  const sameSrcLine = (a, b) => !!srcLineStarts && lineIdxOf(a) === lineIdxOf(b);
 
   let i = 0;
   const skipSp = () => { while (i < s.length && (s[i] === ' ' || s[i] === '\t')) i++; };
@@ -949,7 +981,15 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
           pendingTie.dur += dur;
           // v27: the merged event's span grows to cover this final
           // segment too (its start stays at the first segment).
-          if (noteSpan && pendingTie.srcStart !== undefined) pendingTie.srcEnd = noteSpan.end;
+          // v28: only while the segment stays on the SAME source
+          // line as the span so far — a chain that crosses into
+          // the channel's next section line keeps the span it had
+          // (see sameSrcLine above; cross-line chains produced
+          // multi-thousand-char highlight ranges in real songs).
+          if (noteSpan && pendingTie.srcStart !== undefined
+            && sameSrcLine(pendingTie.srcEnd - 1, noteSpan.start)
+            && sameSrcLine(pendingTie.srcEnd - 1, noteSpan.end - 1))
+            pendingTie.srcEnd = noteSpan.end;
           if (!tied) flushTie();
         } else {
           flushTie();

@@ -116,10 +116,20 @@ label.vol{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--sub
    channel monitor) moved to the pop-out player window
    (?player=popup, #playerPopupSection below); the main page
    keeps this compact bar so the load -> play flow fits on one
-   laptop screen. The mixer stays under it. */
+   laptop screen. (v28: the bar's play/stop buttons moved out
+   to #transportSection under the editor — see below.) */
 .compact-bar{display:flex;gap:12px;align-items:flex-start;background:var(--c-panel);border:1px solid var(--c-line);border-radius:14px;padding:12px 14px}
 .compact-bar #play{flex:0 0 auto}
 .compact-bar #stop{flex:0 0 auto;margin-top:3px}
+/* ---- simple transport under the editor (v28, user request) ----
+   The editor leads the page; directly beneath it sit ONLY the
+   existing play/stop buttons and the existing master volume —
+   both MOVED here, never duplicated (the per-module gains stay
+   in the mixer section, which remains the last block). */
+#transportSection{display:flex;gap:14px;align-items:center}
+#transportSection #play{flex:0 0 auto}
+#transportSection #stop{flex:0 0 auto}
+#transportSection .mgain.master{flex:1 1 auto;border-top:0;margin-top:0;padding-top:0}
 .compact-main{flex:1 1 auto;min-width:0}
 .compact-title-row{display:flex;align-items:center;gap:10px;min-width:0}
 #songTitle{font-size:17px;font-weight:900;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -302,74 +312,10 @@ ul.samples li{padding:2px 0}
 <div class="console">
 <div class="cbar">
 <span class="cdot" style="background:#ff5f57"></span><span class="cdot" style="background:#febc2e"></span><span class="cdot" style="background:#28c840"></span>
-<span class="cbrand"><b>MMLDRV</b> PLAYER <span class="cver" id="appVersion">v27</span> — fmgen engine</span>
+<span class="cbrand"><b>MMLDRV</b> PLAYER <span class="cver" id="appVersion">v28</span> — fmgen engine</span>
 </div>
 <div class="deck">
 <div class="deck-main">
-
-<section id="playerPopupSection">
-<div class="track-head">
-<div class="cover" aria-hidden="true"><svg viewBox="0 0 118 118" xmlns="http://www.w3.org/2000/svg"><rect width="118" height="118" fill="#05070a"/><g fill="#17b3a0"><rect x="10" y="66" width="7" height="30"/><rect x="21" y="54" width="7" height="42"/><rect x="32" y="72" width="7" height="24"/><rect x="43" y="44" width="7" height="52"/><rect x="54" y="60" width="7" height="36"/><rect x="65" y="76" width="7" height="20"/></g><rect x="43" y="44" width="7" height="10" fill="#ffb454"/><rect x="82" y="14" width="26" height="26" rx="3" fill="none" stroke="#2fe6cf" stroke-width="2"/><g stroke="#2fe6cf" stroke-width="2"><path d="M88 14v-6M96 14v-6M104 14v-6M88 46v-6M96 46v-6M104 46v-6M82 20h-6M82 28h-6M82 36h-6M114 20h-6M114 28h-6M114 36h-6"/></g><circle cx="95" cy="27" r="4" fill="#2fe6cf"/><path d="M8 104 Q 30 96, 52 102 T 110 100" fill="none" stroke="#2fe6cf" stroke-width="2"/></svg></div>
-<div class="track-meta">
-<div class="tfile" id="ppFileName">NO SONG LOADED</div>
-<div class="ttitle" id="ppTitle">WEB版MMLDRV プレイヤー</div>
-<div class="tsub" id="ppMeta">メイン画面で曲を読み込むと、ここに曲情報が表示されます。再生・停止はメイン画面へ指令を送り、音はメイン画面から出ます。</div>
-<div class="tchips" id="ppChips"></div>
-</div>
-</div>
-<div class="spec-panel">
-<div class="spec-head"><span class="label">Spectrum — 32 Band</span><span class="pstate" id="ppStateWrap"><span class="pdot"></span><span id="ppState">STOPPED</span></span></div>
-<canvas id="ppSpectrum" width="880" height="296"></canvas>
-</div>
-<div id="ppProg"><div id="ppSeekLoop"></div><div id="ppProgFill"></div><div id="ppSeekKnob"></div><div id="ppSeekMark">▼ LOOP</div></div>
-<div class="posrow">
-<span id="ppPos">0:00.0 / 0:00.0（tick 0 / 0）</span>
-<span id="ppLoopCount"></span>
-<span id="ppBarTick">BAR 001 · TICK 0</span>
-</div>
-<div class="row transport">
-<button id="ppPlay" disabled>▶</button><button id="ppStop" disabled>■</button>
-<span id="ppStatus" class="note">メイン画面へ接続中…</span>
-</div>
-<div class="mon-head"><span class="label">Channel Monitor — チャンネル発音モニター</span></div>
-<div id="ppMonitor"><span class="note">メイン画面で曲を読み込むと発音モニターが出ます</span></div>
-</section>
-
-<section id="playerSection">
-<div class="compact-bar">
-<button id="play" disabled>▶</button>
-<button id="stop">■</button>
-<div class="compact-main">
-<div class="compact-title-row">
-<span id="songTitle">WEB版MMLDRV</span>
-<span class="pstate" id="playStateWrap"><span class="pdot"></span><span id="playState">STOPPED</span></span>
-<span id="loopCount"></span>
-</div>
-<div id="prog" class="mini"><div id="seekLoop"></div><div id="progFill"></div><div id="seekKnob"></div><div id="seekMark">▼ LOOP</div></div>
-<div class="compact-sub">
-<span id="songFileName">NO SONG LOADED</span>
-<span id="pos">0:00.0 / 0:00.0（tick 0 / 0）</span>
-<span id="barTick">BAR 001 · TICK 0</span>
-</div>
-</div>
-<div class="compact-side">
-<button id="popoutPlayer">プレイヤーを別窓で開く</button>
-<label class="vol">FMコア <select id="fmcore">
-<option value="fmgen" selected>fmgen（純正相当）</option>
-<option value="ymfm">ymfm</option>
-<option value="js">JS近似コア</option>
-</select></label>
-</div>
-</div>
-<div class="row" style="margin-top:8px"><span id="status" class="note">曲を読み込んでください</span></div>
-<pre id="log"></pre>
-</section>
-
-<section id="presetSection" style="display:none">
-<h2>プリセット曲（ワンクリック）</h2>
-<div id="presets"><span class="note">読み込み中…</span></div>
-<p class="note">プリセットは検証済みのバランス調整（docs/BALANCE.md）で鳴ります。自分で貼り付けたMMLは調整なし（等倍）で鳴ります。</p>
-</section>
 
 <section id="editorSection">
 <h2>MMLを読み込む</h2>
@@ -429,6 +375,82 @@ ul.samples li{padding:2px 0}
 <p class="note">MMLファイルはエディタへドラッグ＆ドロップでも読み込めます。ダウンロードは Shift_JIS（CRLF）で、読み込んだファイル名で保存されます。</p>
 </section>
 
+<section id="transportSection">
+<button id="play" disabled>▶</button>
+<button id="stop">■</button>
+<div class="mgain master">
+<span class="mgain-name">MASTER</span>
+<input type="range" id="vol" min="0" max="100" value="100">
+<span class="mgain-val" id="volVal">100%</span>
+<span></span><span></span>
+<div class="mgain-meter"><i id="masterMeter"></i></div>
+</div>
+</section>
+
+<section id="playerPopupSection">
+<div class="track-head">
+<div class="cover" aria-hidden="true"><svg viewBox="0 0 118 118" xmlns="http://www.w3.org/2000/svg"><rect width="118" height="118" fill="#05070a"/><g fill="#17b3a0"><rect x="10" y="66" width="7" height="30"/><rect x="21" y="54" width="7" height="42"/><rect x="32" y="72" width="7" height="24"/><rect x="43" y="44" width="7" height="52"/><rect x="54" y="60" width="7" height="36"/><rect x="65" y="76" width="7" height="20"/></g><rect x="43" y="44" width="7" height="10" fill="#ffb454"/><rect x="82" y="14" width="26" height="26" rx="3" fill="none" stroke="#2fe6cf" stroke-width="2"/><g stroke="#2fe6cf" stroke-width="2"><path d="M88 14v-6M96 14v-6M104 14v-6M88 46v-6M96 46v-6M104 46v-6M82 20h-6M82 28h-6M82 36h-6M114 20h-6M114 28h-6M114 36h-6"/></g><circle cx="95" cy="27" r="4" fill="#2fe6cf"/><path d="M8 104 Q 30 96, 52 102 T 110 100" fill="none" stroke="#2fe6cf" stroke-width="2"/></svg></div>
+<div class="track-meta">
+<div class="tfile" id="ppFileName">NO SONG LOADED</div>
+<div class="ttitle" id="ppTitle">WEB版MMLDRV プレイヤー</div>
+<div class="tsub" id="ppMeta">メイン画面で曲を読み込むと、ここに曲情報が表示されます。再生・停止はメイン画面へ指令を送り、音はメイン画面から出ます。</div>
+<div class="tchips" id="ppChips"></div>
+</div>
+</div>
+<div class="spec-panel">
+<div class="spec-head"><span class="label">Spectrum — 32 Band</span><span class="pstate" id="ppStateWrap"><span class="pdot"></span><span id="ppState">STOPPED</span></span></div>
+<canvas id="ppSpectrum" width="880" height="296"></canvas>
+</div>
+<div id="ppProg"><div id="ppSeekLoop"></div><div id="ppProgFill"></div><div id="ppSeekKnob"></div><div id="ppSeekMark">▼ LOOP</div></div>
+<div class="posrow">
+<span id="ppPos">0:00.0 / 0:00.0（tick 0 / 0）</span>
+<span id="ppLoopCount"></span>
+<span id="ppBarTick">BAR 001 · TICK 0</span>
+</div>
+<div class="row transport">
+<button id="ppPlay" disabled>▶</button><button id="ppStop" disabled>■</button>
+<span id="ppStatus" class="note">メイン画面へ接続中…</span>
+</div>
+<div class="mon-head"><span class="label">Channel Monitor — チャンネル発音モニター</span></div>
+<div id="ppMonitor"><span class="note">メイン画面で曲を読み込むと発音モニターが出ます</span></div>
+</section>
+
+<section id="playerSection">
+<div class="compact-bar">
+<div class="compact-main">
+<div class="compact-title-row">
+<span id="songTitle">WEB版MMLDRV</span>
+<span class="pstate" id="playStateWrap"><span class="pdot"></span><span id="playState">STOPPED</span></span>
+<span id="loopCount"></span>
+</div>
+<div id="prog" class="mini"><div id="seekLoop"></div><div id="progFill"></div><div id="seekKnob"></div><div id="seekMark">▼ LOOP</div></div>
+<div class="compact-sub">
+<span id="songFileName">NO SONG LOADED</span>
+<span id="pos">0:00.0 / 0:00.0（tick 0 / 0）</span>
+<span id="barTick">BAR 001 · TICK 0</span>
+</div>
+</div>
+<div class="compact-side">
+<button id="popoutPlayer">プレイヤーを別窓で開く</button>
+<label class="vol">FMコア <select id="fmcore">
+<option value="fmgen" selected>fmgen（純正相当）</option>
+<option value="ymfm">ymfm</option>
+<option value="js">JS近似コア</option>
+</select></label>
+</div>
+</div>
+<div class="row" style="margin-top:8px"><span id="status" class="note">曲を読み込んでください</span></div>
+<pre id="log"></pre>
+</section>
+
+<section id="presetSection" style="display:none">
+<h2>プリセット曲（ワンクリック）</h2>
+<div id="presets"><span class="note">読み込み中…</span></div>
+<p class="note">プリセットは検証済みのバランス調整（docs/BALANCE.md）で鳴ります。自分で貼り付けたMMLは調整なし（等倍）で鳴ります。</p>
+</section>
+
+
+
 <section>
 <h2>SPWサンプル（.wav / .mpd / .zip）</h2>
 <div id="dropZone">サンプルファイル（.zip のまま可）をここにドラッグ＆ドロップ<br><span style="font-size:12px">（.mml ファイルを落とすと曲として読み込みます）</span></div>
@@ -450,13 +472,7 @@ ul.samples li{padding:2px 0}
 <div class="mix-head"><span class="label">Module Mixer — モジュール別音量</span></div>
 <div class="note" style="margin-bottom:4px">基準バランスからの調整量です。プリセット曲は検証済みバランス、貼り付け／ファイルのMMLは等倍が基準。再生中の変更も即反映されます。M = ミュート、S = ソロ（このセッション限り）。調整量は曲ごとにこのブラウザへ自動保存され、次に同じ曲を読み込むと戻ります。上げすぎると音が割れることがあります</div>
 <div id="moduleGains"><span class="note">曲を読み込むとモジュールごとに調整できます</span></div>
-<div class="mgain master">
-<span class="mgain-name">MASTER</span>
-<input type="range" id="vol" min="0" max="100" value="100">
-<span class="mgain-val" id="volVal">100%</span>
-<span></span><span></span>
-<div class="mgain-meter"><i id="masterMeter"></i></div>
-</div>
+
 <button id="resetGains">バランスをリセット</button>
 </section>
 
@@ -626,5 +642,5 @@ window.addEventListener('load', () => {
   }, 300);
 });
 </script>
-<script type="module" src="app.js?v=v27"></script>
+<script type="module" src="app.js?v=v28"></script>
 </body></html>
