@@ -60,6 +60,19 @@
 //   { kind: 'sample', from }                   — controller
 //     asks the hub for a fresh tick NOW (v25; fire-and-forget,
 //     the answer is the ordinary 'tick' broadcast).
+//   { kind: 'vol', from, value }               — master volume
+//     broadcast (v29): the sender's master volume (0..100) is
+//     now this. Every other instance APPLIES it to its own
+//     volume controls (and to its gain, on the hub). Applying
+//     a received value is not a user edit and never sends
+//     anything back, so the broadcast cannot loop.
+//   { kind: 'volset', from, value }            — a controller
+//     asks the hub to set the master volume (v29). Only a hub
+//     (an instance with onCommand) acts on it: it applies the
+//     value and rebroadcasts 'vol' once, which is what every
+//     window — the requester included — then applies. The full
+//     state also carries masterVol, so a window opened later
+//     learns the current value from the hub's 'state' reply.
 //
 // The transport is injected ({ postMessage, onmessage }), so
 // the protocol is verifiable headlessly with a fake bus
@@ -70,12 +83,19 @@
 // so the three protocols can never interleave, and versioned
 // for the same stale-cache reason as the others.
 
-import { APP_VERSION } from './version.js?v=v28';
+import { APP_VERSION } from './version.js?v=v29';
 
 export const PLAYER_REMOTE_MODULE_VERSION = APP_VERSION;
 
 export function playerRemoteChannelName(version) {
   return `mmldrv-player:${version}`;
+}
+
+// Master volumes travel as integers 0..100 (the slider's own
+// unit). Anything else on the channel is clamped, never trusted.
+export function clampMasterVolume(v) {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 100;
 }
 
 export function createPlayerRemote(deps) {
@@ -86,6 +106,10 @@ export function createPlayerRemote(deps) {
     onHello = null,     // hub side: () => void (a pop-out asked for state)
     onSample = null,    // hub side: () => void (a pop-out asked for a fresh tick, v25)
     onState = null,     // controller side: (state, kind) => void; kind is 'state' | 'tick'
+    onVolume = null,    // (value, isRequest) => void (v29): 'vol'
+                        // broadcasts arrive with isRequest=false on
+                        // every instance; 'volset' arrives with
+                        // isRequest=true on hubs only (onCommand set)
     timeoutMs = 8000,   // command round-trip budget before "no answer"
     pingTimeoutMs = 1500,
   } = deps;
@@ -124,6 +148,20 @@ export function createPlayerRemote(deps) {
       // controller must never make another controller believe
       // ticks are being served.
       if (onSample) onSample();
+      return;
+    }
+    if (msg.kind === 'vol') {
+      // Master volume broadcast (v29): every instance applies
+      // it. Applying never sends, so this cannot loop.
+      if (onVolume) onVolume(clampMasterVolume(msg.value), false);
+      return;
+    }
+    if (msg.kind === 'volset') {
+      // Only a hub acts on a volume request (v29), exactly like
+      // ping/sample: a controller must never make another
+      // controller believe a hub applied its request. The hub
+      // applies and rebroadcasts 'vol' (see app.js).
+      if (onCommand && onVolume) onVolume(clampMasterVolume(msg.value), true);
       return;
     }
     if (msg.kind === 'result') {
@@ -221,6 +259,22 @@ export function createPlayerRemote(deps) {
     broadcastTick(tick) {
       try {
         channel.postMessage({ kind: 'tick', from: clientId, ...(tick || {}) });
+      } catch { /* channel gone: nothing to notify */ }
+    },
+    // Any instance: broadcast "my master volume is now this"
+    // (v29). Sent ONLY from genuine user edits of a volume
+    // control; receivers apply silently, so no loop can form.
+    broadcastVolume(value) {
+      try {
+        channel.postMessage({ kind: 'vol', from: clientId, value: clampMasterVolume(value) });
+      } catch { /* channel gone: nothing to notify */ }
+    },
+    // Controller: ask the hub to set the master volume (v29).
+    // Fire-and-forget — the hub's answering 'vol' broadcast is
+    // what the requester applies, like requestSample's tick.
+    sendVolume(value) {
+      try {
+        channel.postMessage({ kind: 'volset', from: clientId, value: clampMasterVolume(value) });
       } catch { /* channel gone: nothing to notify */ }
     },
     pendingCount: () => pending.size,

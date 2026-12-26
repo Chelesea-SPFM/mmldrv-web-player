@@ -26,7 +26,7 @@
 // cannot be mapped are dropped, never guessed.
 //
 // Pure module (no DOM), so tools/verify-follow.mjs can drive it.
-import { APP_VERSION } from './version.js?v=v28';
+import { APP_VERSION } from './version.js?v=v29';
 
 export const FOLLOW_MODULE_VERSION = APP_VERSION;
 
@@ -116,19 +116,21 @@ export function buildFollowIndex(song, built, text, editorText) {
   return { totalTicks, progressLoopTick, channels };
 }
 
-// The source ranges sounding at progress-local `tick` after
-// `loopCount` progress-channel wraps. Returns { ranges, firstLine }
-// with ranges sorted and de-duplicated ([start, end) pairs in
-// editor-text offsets) and firstLine the smallest 1-based line
-// among them (null when nothing sounds).
-export function followRangesAt(index, tick, loopCount) {
-  if (!index) return { ranges: [], firstLine: null };
+// Shared core: everything sounding at a playback position.
+// Returns the de-duplicated sorted highlight ranges, the
+// per-channel sounding entries (channel order, { key, line,
+// srcStart, srcEnd } — channels sharing one source line, e.g.
+// "M3:6,7", each get an entry), the smallest sounding line, and
+// the unrolled position the answer was computed for.
+function soundingAt(index, tick, loopCount) {
+  if (!index) return { ranges: [], sounding: [], firstLine: null, unrolled: 0 };
   const { totalTicks, progressLoopTick } = index;
   let unrolled = Math.max(0, tick | 0);
   if (loopCount > 0 && progressLoopTick !== null && totalTicks > progressLoopTick)
     unrolled += loopCount * (totalTicks - progressLoopTick);
   const seen = new Set();
   const ranges = [];
+  const sounding = [];
   let firstLine = null;
   for (const c of index.channels) {
     let local = unrolled;
@@ -145,6 +147,7 @@ export function followRangesAt(index, tick, loopCount) {
     if (hit < 0) continue;
     const n = notes[hit];
     if (local >= n.end) continue;
+    sounding.push({ key: c.module + ':' + c.ch, line: n.line, srcStart: n.srcStart, srcEnd: n.srcEnd });
     const key = n.srcStart + ':' + n.srcEnd;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -152,5 +155,114 @@ export function followRangesAt(index, tick, loopCount) {
     if (firstLine === null || n.line < firstLine) firstLine = n.line;
   }
   ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  return { ranges, firstLine };
+  return { ranges, sounding, firstLine, unrolled };
+}
+
+// The source ranges sounding at progress-local `tick` after
+// `loopCount` progress-channel wraps. Returns { ranges, firstLine }
+// with ranges sorted and de-duplicated ([start, end) pairs in
+// editor-text offsets) and firstLine the smallest 1-based line
+// among them (null when nothing sounds).
+export function followRangesAt(index, tick, loopCount) {
+  const s = soundingAt(index, tick, loopCount);
+  return { ranges: s.ranges, firstLine: s.firstLine };
+}
+
+// The follow target choices for the UI selector: one entry per
+// indexed channel, in channel order, labelled the way MML channel
+// headers are written (M1:1). The empty selection (自動) is the
+// caller's own first option, not part of this list.
+export function followChannelOptions(index) {
+  if (!index || !Array.isArray(index.channels)) return [];
+  return index.channels.map(c => ({
+    key: c.module + ':' + c.ch,
+    label: `M${c.module}:${c.ch}`,
+  }));
+}
+
+// How long the auto-mode primary channel may stay silent before
+// the tracker re-picks: one bar (the driver's bar is 768 ticks).
+export const FOLLOW_PRIMARY_GRACE_TICKS = 768;
+
+// Stateful follow tracker (v29): followRangesAt plus an ANCHOR
+// line for the auto-scroll. The v27/v28 anchor was firstLine —
+// the smallest line among ALL sounding ranges — and on dense
+// multi-channel songs that rule breaks down (measured on
+// exelica, user report 2026-12-26: 「46秒あたりはもう追従でき
+// てない」): at tick 26500 (~46 s) 15 notes sound across lines
+// 495..597 (~7 editor viewports), and the minimum line belongs
+// to a pad note that started at tick 24292 on line 495, so the
+// view sat parked on a note begun ~3.8 s earlier while every
+// current onset happened far below the fold; elsewhere the
+// minimum bounced 459 -> 476 -> 494 -> 459 within 0.3 s as
+// short notes came and went on high channels. The ranges were
+// always right; the anchor was meaningless.
+//
+// Anchor rules (v29):
+//   - A target channel is chosen (targetKey 'module:ch'): the
+//     anchor is that channel's sounding note. While it rests,
+//     anchorLine is null and the caller does NOT scroll — the
+//     view stays where it was instead of jumping elsewhere.
+//   - 自動 (no target): a sticky PRIMARY channel. The primary
+//     is the first channel in channel order that is sounding
+//     when (re)picked. While the primary sounds, the anchor is
+//     its note — one channel's lines move monotonically through
+//     the text, so the view glides instead of bouncing. Brief
+//     rests (under FOLLOW_PRIMARY_GRACE_TICKS of silence) hold
+//     the view; a longer silence re-picks the primary to the
+//     first sounding channel in order. A position discontinuity
+//     (restart, or a jump over a bar between calls) also
+//     re-picks. Measured on exelica's first pass: 10 scrolls /
+//     1 reversal (vs the min-line rule's 35 / 15) and the anchor
+//     note's mean age 0.92 s.
+// rangesAt(tick, loopCount, targetKey) -> { ranges, anchorLine,
+// firstLine } (firstLine kept for the legacy caller).
+export function createFollowTracker(index) {
+  let primaryKey = null;
+  let silentSinceU = null;
+  let lastU = null;
+  function rangesAt(tick, loopCount, targetKey) {
+    const s = soundingAt(index, tick, loopCount);
+    const U = s.unrolled;
+    let anchorLine = null;
+    if (targetKey) {
+      const t = s.sounding.find(e => e.key === targetKey);
+      anchorLine = t ? t.line : null; // resting target: hold position
+      primaryKey = null;
+      silentSinceU = null;
+    } else {
+      // Restart / seek-like jump: forget the primary and re-pick
+      // from the channels sounding at the new position.
+      if (lastU === null || U < lastU || U - lastU > FOLLOW_PRIMARY_GRACE_TICKS) {
+        primaryKey = null;
+        silentSinceU = null;
+      }
+      const cur = primaryKey ? s.sounding.find(e => e.key === primaryKey) : null;
+      if (cur) {
+        anchorLine = cur.line;
+        silentSinceU = null;
+      } else {
+        if (primaryKey) {
+          if (silentSinceU === null) silentSinceU = U;
+          if (U - silentSinceU >= FOLLOW_PRIMARY_GRACE_TICKS) {
+            primaryKey = null;
+            silentSinceU = null;
+          }
+        }
+        if (!primaryKey && s.sounding.length) {
+          primaryKey = s.sounding[0].key;
+          anchorLine = s.sounding[0].line;
+        }
+        // else: the primary is resting inside its grace — hold.
+      }
+    }
+    lastU = U;
+    return { ranges: s.ranges, anchorLine, firstLine: s.firstLine };
+  }
+  function reset() {
+    primaryKey = null;
+    silentSinceU = null;
+    lastU = null;
+  }
+  return { rangesAt, reset };
 }

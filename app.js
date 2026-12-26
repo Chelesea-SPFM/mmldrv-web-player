@@ -14,23 +14,23 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v28';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v28';
-import { highlightText, markSelection } from './editor-highlight.js?v=v28';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v28';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v28';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v28';
-import * as playerRemoteModule from './player-remote.js?v=v28';
-import { APP_VERSION } from './version.js?v=v28';
-import { mixGainsFor } from './mix-gains.js?v=v28';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v28';
-import { encodeSjis } from './sjis-encode.js?v=v28';
-import { createStoreZip } from './zip-store.js?v=v28';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v28';
-import * as wavExportModule from './wav-export.js?v=v28';
-import * as videoExportModule from './video-export.js?v=v28';
-import * as followModule from './follow.js?v=v28';
-import * as editorHighlightModule from './editor-highlight.js?v=v28';
+import { tickToSec } from './compiler.js?v=v29';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v29';
+import { highlightText, markSelection } from './editor-highlight.js?v=v29';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v29';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v29';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v29';
+import * as playerRemoteModule from './player-remote.js?v=v29';
+import { APP_VERSION } from './version.js?v=v29';
+import { mixGainsFor } from './mix-gains.js?v=v29';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v29';
+import { encodeSjis } from './sjis-encode.js?v=v29';
+import { createStoreZip } from './zip-store.js?v=v29';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v29';
+import * as wavExportModule from './wav-export.js?v=v29';
+import * as videoExportModule from './video-export.js?v=v29';
+import * as followModule from './follow.js?v=v29';
+import * as editorHighlightModule from './editor-highlight.js?v=v29';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -407,9 +407,11 @@ function followStale() {
   return followModule.FOLLOW_MODULE_VERSION !== APP_VERSION
     || typeof followModule.buildFollowIndex !== 'function'
     || typeof followModule.followRangesAt !== 'function'
+    || typeof followModule.createFollowTracker !== 'function'
     || typeof editorHighlightModule.markRanges !== 'function';
 }
 let followIndex = null;     // follow.js index of the loaded song (main page)
+let followTracker = null;   // follow.js anchor tracker (v29)
 let followEditorText = null; // ta.value snapshot the index was built against
 let followRanges = [];      // currently painted [start, end) ranges
 let followKey = '';         // signature of followRanges (change detection)
@@ -418,13 +420,44 @@ function followWanted() {
   const tgl = $('followToggle');
   return !tgl || tgl.checked;
 }
-function setFollowRanges(ranges, firstLine) {
-  const key = ranges.map(r => r[0] + '-' + r[1]).join(',');
+// The follow-target selector next to the toggle (v29, user
+// request: 「追従はどこがメインで追いかけるか指定できる方が
+// いい」): '' = 自動 (the tracker's sticky primary channel),
+// otherwise a 'module:ch' key whose channel the scroll anchors
+// to. Read live on every update, so switching takes effect at
+// once; a selection the loaded song does not have is reset to
+// 自動 when the options are rebuilt on load.
+function followTargetValue() {
+  const sel = $('followTarget');
+  return sel && sel.value ? sel.value : null;
+}
+function renderFollowTargetOptions(index) {
+  const sel = $('followTarget');
+  if (!sel) return;
+  const prev = sel.value;
+  const opts = index && typeof followModule.followChannelOptions === 'function'
+    ? followModule.followChannelOptions(index) : [];
+  sel.innerHTML = '<option value="">自動</option>'
+    + opts.map(o => `<option value="${o.key}">${o.label}</option>`).join('');
+  sel.value = opts.some(o => o.key === prev) ? prev : '';
+}
+// anchorLine (v29) is the line the auto-scroll keeps in view —
+// the follow TARGET's note, not the smallest sounding line (the
+// v27/v28 rule: on dense songs it parked the view on long-held
+// notes far from the current onsets; see follow.js). A null
+// anchor (target resting / auto primary in its grace) paints
+// the ranges but does not scroll.
+function setFollowRanges(ranges, anchorLine) {
+  // The anchor is part of the signature: it can move between two
+  // already-painted ranges (the auto primary is re-picked after
+  // a rest while other channels' long notes keep the range set
+  // unchanged), and that move must still scroll.
+  const key = ranges.map(r => r[0] + '-' + r[1]).join(',') + '|' + (anchorLine || '');
   if (key === followKey) return;
   followKey = key;
   followRanges = ranges;
   queueRenderEditor();
-  if (ranges.length && firstLine) scrollEditorToLine(firstLine);
+  if (ranges.length && anchorLine) scrollEditorToLine(anchorLine);
 }
 // Keep a 1-based line visible: no scroll while it is on screen;
 // when it leaves the view, bring it to about a third from the
@@ -444,8 +477,15 @@ function updateFollow(tick, loops) {
     if (followKey) setFollowRanges([], null);
     return;
   }
-  const r = followModule.followRangesAt(followIndex, tick, loops);
-  setFollowRanges(r.ranges, r.firstLine);
+  if (followTracker) {
+    const r = followTracker.rangesAt(tick, loops, followTargetValue());
+    setFollowRanges(r.ranges, r.anchorLine);
+  } else {
+    // Tracker unavailable (mixed-generation page): the v28
+    // behaviour is better than no follow at all.
+    const r = followModule.followRangesAt(followIndex, tick, loops);
+    setFollowRanges(r.ranges, r.firstLine);
+  }
 }
 // Editor pop-out driver (v27): the pop-out has no engine, so it
 // rides the player pop-out protocol (src/player-remote.js) — the
@@ -460,22 +500,33 @@ let followRemote = null;    // player-protocol listener (editor pop-out only)
 let popupFollowState = null;
 let popupFollowText = null;
 let popupFollowIndex = null;
+let popupFollowTracker = null; // v29 anchor tracker for the pop-out's index
 let popupFollowEditAt = 0;
 function popupIndexFor(text) {
   if (popupFollowText === text) return popupFollowIndex;
   if (performance.now() - popupFollowEditAt < 600) return null; // let typing settle
   popupFollowText = text;
   popupFollowIndex = null;
+  popupFollowTracker = null;
   if (followStale()) return null;
   try {
     const compiled = compileSong(text);
     popupFollowIndex = followModule.buildFollowIndex(compiled.song, compiled.built, text, text);
-  } catch { popupFollowIndex = null; }
+    if (popupFollowIndex && typeof followModule.createFollowTracker === 'function')
+      popupFollowTracker = followModule.createFollowTracker(popupFollowIndex);
+  } catch { popupFollowIndex = null; popupFollowTracker = null; }
+  renderFollowTargetOptions(popupFollowIndex);
   return popupFollowIndex;
 }
 function onPopupFollowState(state) {
   popupFollowState = state;
-  if (!state || !state.playing) setFollowRanges([], null);
+  // v29: the hub's state carries its master volume — a pop-out
+  // opened later starts from the hub's value, not from 100%.
+  if (state && typeof state.masterVol === 'number') applyMasterVolume(state.masterVol);
+  if (!state || !state.playing) {
+    setFollowRanges([], null);
+    if (popupFollowTracker) popupFollowTracker.reset();
+  }
 }
 function onPopupFollowTick(msg) {
   const st = popupFollowState;
@@ -488,8 +539,13 @@ function onPopupFollowTick(msg) {
     if (followKey) setFollowRanges([], null);
     return;
   }
-  const r = followModule.followRangesAt(idx, msg.tick | 0, msg.loopCount | 0);
-  setFollowRanges(r.ranges, r.firstLine);
+  if (popupFollowTracker) {
+    const r = popupFollowTracker.rangesAt(msg.tick | 0, msg.loopCount | 0, followTargetValue());
+    setFollowRanges(r.ranges, r.anchorLine);
+  } else {
+    const r = followModule.followRangesAt(idx, msg.tick | 0, msg.loopCount | 0);
+    setFollowRanges(r.ranges, r.firstLine);
+  }
 }
 // Mirror of the genuine editor's error behaviour: red marker on the
 // error line + GoTo that line (scroll & select it).
@@ -816,6 +872,14 @@ wire('followToggle', 'change', () => {
   // turning it back on resumes from the next visual-loop tick.
   if (!followWanted()) setFollowRanges([], null);
 });
+wire('followTarget', 'change', () => {
+  // v29: switching the follow target re-picks the trackers'
+  // anchor from the next update; the signature reset makes that
+  // update repaint (and scroll) even if the ranges are unchanged.
+  if (followTracker) followTracker.reset();
+  if (popupFollowTracker) popupFollowTracker.reset();
+  followKey = '';
+});
 wire('popoutEditor', 'click', () => {
   if (IS_POPUP) return; // hidden in pop-out mode; never nest
   let w = null;
@@ -1019,6 +1083,9 @@ function buildPlayerState(extra = {}) {
     playing: vis.playing,
     audioState: ctx ? ctx.state : 'none',
     loopCount: loopCounter, sec: lastPosSec, tick: 0, at: Date.now(),
+    // v29: the hub's master volume rides the full state, so a
+    // window opened later starts from the hub's value.
+    masterVol: masterVolume(),
     song: null, ...extra,
   };
   if (!current) return st;
@@ -1248,6 +1315,9 @@ function onPlayerRemoteState(state, kind) {
   ppTick = state.tick || 0;
   ppTotalSec = ppSong ? (ppSong.totalSec || 0) : 0;
   if (typeof state.loopCount === 'number') ppLoopCount = state.loopCount;
+  // v29: the hub's master volume rides the full state — the
+  // pop-out's own volume control starts from the hub's value.
+  if (typeof state.masterVol === 'number') applyMasterVolume(state.masterVol);
   if (!ppPlaying) { ppBands = null; ppChanStates = null; ppBandsShown.fill(0); }
   renderPpSong();
   renderPpButtons();
@@ -1399,6 +1469,8 @@ try {
         channel: pbc,
         clientId: `player-pop:${Math.random().toString(36).slice(2)}`,
         onState: onPlayerRemoteState,
+        // v29: master volume broadcasts from any window land here.
+        onVolume: (v) => applyMasterVolume(v),
       });
       ppInit();
     } else if (!IS_POPUP) {
@@ -1410,6 +1482,15 @@ try {
         // v25: the pop-out pulls fresh ticks (it is the visible
         // page when this one is hidden); answer promptly.
         onSample: () => maybeBroadcastPlayerTick(true),
+        // v29: master volume sharing. A 'vol' broadcast from
+        // another main window is applied silently; a 'volset'
+        // request from a pop-out is applied AND rebroadcast as
+        // 'vol' once, so every window converges on the value.
+        // Applying never sends, so neither path can loop.
+        onVolume: (v, isRequest) => {
+          applyMasterVolume(v);
+          if (isRequest && playerRemote) playerRemote.broadcastVolume(masterVolume());
+        },
       });
     } else if (IS_POPUP && !followStale()) {
       // v27: the editor pop-out follows playback by listening to
@@ -1431,6 +1512,10 @@ try {
           if (kind === 'tick') onPopupFollowTick(state);
           else onPopupFollowState(state);
         },
+        // v29: master volume broadcasts land here too (this
+        // remote is also the pop-out's volume-request channel:
+        // userSetMasterVolume sends 'volset' through it).
+        onVolume: (v) => applyMasterVolume(v),
       });
       followRemote.requestState();
     }
@@ -1623,6 +1708,8 @@ function loadMMLText(text, name, source) {
     current = null;
     loadedText = null;
     followIndex = null;
+    followTracker = null;
+    renderFollowTargetOptions(null);
     followEditorText = null;
     setFollowRanges([], null);
     renderInfo();
@@ -1646,14 +1733,20 @@ function loadMMLText(text, name, source) {
   // editor's (LF-normalized) text. Preset loads never touch the
   // editor, so they get no index — follow stays off for them.
   followIndex = null;
+  followTracker = null;
   followEditorText = null;
   setFollowRanges([], null);
   if (source !== 'preset' && !followStale()) {
     try {
       followIndex = followModule.buildFollowIndex(compiled.song, compiled.built, text, ta.value);
-      if (followIndex) followEditorText = ta.value;
-    } catch { followIndex = null; followEditorText = null; }
+      if (followIndex) {
+        followEditorText = ta.value;
+        if (typeof followModule.createFollowTracker === 'function')
+          followTracker = followModule.createFollowTracker(followIndex);
+      }
+    } catch { followIndex = null; followTracker = null; followEditorText = null; }
   }
+  renderFollowTargetOptions(followIndex);
   refreshSamples();
   // Editor line marks reflect the editor's own text; preset loads do
   // not touch the textarea, so they clear any stale marks instead.
@@ -1867,7 +1960,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v28');
+  await ctx.audioWorklet.addModule('worklet.js?v=v29');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1934,11 +2027,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v28')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v29')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v28')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v29')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -1977,14 +2070,62 @@ function stopPlayback() {
 }
 wire('play', 'click', () => { startPlayback(); });
 wire('stop', 'click', () => { stopPlayback(); });
-wire('vol', 'input', () => {
-  const v = $('vol').value;
-  if (gainNode) gainNode.gain.value = v / 100;
-  const vv = $('volVal');
-  if (vv) vv.textContent = v + '%';
+
+// ---------- master volume, shared across windows (v29) ----------
+// User report on v28: 「メイン画面のマスターボリュームとエディ
+// タのマスターボリュームが同期されてない」. Inventory of the
+// shipped package: there is exactly ONE master volume control,
+// #vol in the transport section — but every page instance (main
+// window, editor pop-out, player pop-out) runs its own copy of
+// this page with its own #vol state, and nothing propagated a
+// change between instances. Each window therefore held its own
+// value (a fresh window always started at 100%), the audible
+// gain followed only the main window's own slider, and the
+// pop-outs had no visible volume control at all. Fix: the value
+// is shared over the player protocol (src/player-remote.js):
+//   - a genuine user edit in ANY window travels: the hub
+//     broadcasts 'vol'; a pop-out sends 'volset' and the hub
+//     applies it and rebroadcasts 'vol' once;
+//   - applyMasterVolume (below) only writes — it never sends —
+//     so a received value can never echo back (no loop);
+//   - the full player state carries masterVol, so a window
+//     opened later starts from the hub's current value;
+//   - both pop-outs gain a visible master volume control of
+//     their own (#popupVol in the editor pop-out's remote bar,
+//     #ppVol in the player pop-out), all fed by the same apply.
+function masterVolume() {
+  const el = $('vol');
+  const n = el ? parseInt(el.value, 10) : NaN;
+  return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 100;
+}
+function applyMasterVolume(v) {
+  const n = playerRemoteModule && typeof playerRemoteModule.clampMasterVolume === 'function'
+    ? playerRemoteModule.clampMasterVolume(v) : Math.min(100, Math.max(0, Math.round(Number(v) || 0)));
+  // Every volume widget in this document converges on the value
+  // (the ones belonging to other modes are hidden here, but
+  // their state is this instance's state — keep it truthful).
+  for (const id of ['vol', 'popupVol', 'ppVol']) {
+    const el = $(id);
+    if (el && el.value !== String(n)) el.value = n;
+  }
+  for (const id of ['volVal', 'popupVolVal', 'ppVolVal']) {
+    const el = $(id);
+    if (el) el.textContent = n + '%';
+  }
+  if (gainNode) gainNode.gain.value = n / 100;
   const mm = $('masterMeter');
-  if (mm && !vis.playing) mm.style.width = v + '%';
-});
+  if (mm && !vis.playing) mm.style.width = n + '%';
+}
+function userSetMasterVolume(v) {
+  applyMasterVolume(v);
+  const n = masterVolume();
+  if (IS_PLAYER_POPUP) { if (playerRemote) playerRemote.sendVolume(n); }
+  else if (IS_POPUP) { if (followRemote) followRemote.sendVolume(n); }
+  else if (playerRemote) playerRemote.broadcastVolume(n);
+}
+wire('vol', 'input', () => userSetMasterVolume($('vol').value));
+wire('popupVol', 'input', () => userSetMasterVolume($('popupVol').value));
+wire('ppVol', 'input', () => userSetMasterVolume($('ppVol').value));
 
 // ---------- console visuals (v21) ----------
 // Live spectrum (AnalyserNode tapped off the master gain — see
@@ -2209,6 +2350,7 @@ function stopVisuals(state) {
   setPlayState(state || 'STOPPED');
   updateMonitor(-1);
   setFollowRanges([], null);
+  if (followTracker) followTracker.reset(); // v29: next play re-picks the anchor primary
   refreshMixerStates();
   const mm = $('masterMeter');
   if (mm) mm.style.width = $('vol').value + '%';
@@ -2261,11 +2403,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v28')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v29')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v28')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v29')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }
