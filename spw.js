@@ -7,7 +7,7 @@
 // Samples whose data could not be decoded (.mpd, pending research) are
 // flagged at build time by the app, not here.
 
-import { glideSteps, pitchEvents, tremoloSteps } from './ym2151.js?v=v31';
+import { glideSteps, pitchEvents, tremoloSteps } from './ym2151.js?v=v32';
 
 export class SPWDriver {
   constructor(moduleNo) { this.module = moduleNo; }
@@ -41,7 +41,12 @@ export class SPWDriver {
       const noteLen = Math.max(0, (ends.get(ev) ?? ev.tick) - ev.tick);
       const num = ev.tone;
       if (num === null || num === undefined) continue;
-      const pcm = pcmTable[num];
+      // Genuine changeTone order: a P sample wins; otherwise an
+      // @w wavetable definition under the same number sounds
+      // (v32). The wavetable is a synthetic looping sample whose
+      // declared rate makes ratio playback equal the genuine
+      // absolute rate trunc(32 * hz) — see prepare.js.
+      const pcm = pcmTable[num] || ((song.waves || {})[num] ? { file: '@w' + num, baseMidi: 60 } : null);
       if (!pcm) { ops.push({ tick: ev.tick, type: 'missingSample', ch: chan.ch, num }); continue; }
       // SPPCM volume per the original driver (mdldrvSPPCM.cpp):
       // reg = panVol * iVolume * MasterVolume / (127*127), iVolume
@@ -114,8 +119,14 @@ export class SPWDriver {
   //   H / M commands          -> regs 0x09/0x06 and 0x0B (sppcmReg),
   //                              modes 3-5 also swap in the generated
   //                              noise table (sppcmNoise)
-  // The @ wavetable synthesis path (tone defs as 32-sample tables)
-  // stays unimplemented, as before v30 (docs/SPPCM_DEVICE.md).
+  // The @w wavetable path (v32): a tone number with no P sample
+  // but an @w definition uploads the 32-byte table as a synthetic
+  // sample (prepare.js) via the same sppcmTone op, and setToneNo
+  // takes the wavetable branch — dSample = trunc(32 * hz) in
+  // every mode 0-5 — so its rate ops carry the absolute rate
+  // whenever the current tone is a wavetable. In noise modes
+  // (M3-5) changeTone does NOT upload the table (the generated
+  // noise table stays loaded), exactly as in the genuine driver.
   compileDeviceChannel(chan, song) {
     const ops = [];
     const pcmTable = song.pcm[this.module] || {};
@@ -126,6 +137,7 @@ export class SPWDriver {
       notes.forEach((n, k) => ends.set(n, k + 1 < notes.length ? notes[k + 1].tick : (chan.totalTicks ?? n.tick + n.dur)));
     }
     let curNum = undefined; // last tone number sent to the device
+    let curWave = false; // current tone is an @w wavetable (v32)
     let lastEnvKey = undefined;
     let curMode = 0; // M command state (wavetable branches in setToneNo)
     const panVolsFor = (ev) => {
@@ -170,16 +182,17 @@ export class SPWDriver {
       const num = ev.tone;
       if (num === null || num === undefined) continue;
       const pcm = pcmTable[num];
-      if (!pcm) { ops.push({ tick: ev.tick, type: 'missingSample', ch: chan.ch, num }); continue; }
+      const wave = !pcm && !!(song.waves || {})[num];
+      if (!pcm && !wave) { ops.push({ tick: ev.tick, type: 'missingSample', ch: chan.ch, num }); continue; }
       const v127 = ev.vStep !== null && ev.vStep !== undefined ? Math.trunc(ev.vStep * 127 / 15) : (ev.vol127 ?? 127);
       const detuneFactor = Math.pow(2, ev.detune / 64 / 12);
-      const rateFor = (midiFloat) => Math.pow(2, (midiFloat - pcm.baseMidi) / 12) * detuneFactor;
-      // Noise modes (M3-5): the channel's data is a generated
-      // 32-step-cycle table and setToneNo's wavetable branches all
-      // reduce to dSample = trunc(32 * hz) — the rate op carries
-      // the absolute device rate instead of a sample ratio.
+      const rateFor = (midiFloat) => Math.pow(2, (midiFloat - (pcm ? pcm.baseMidi : 60)) / 12) * detuneFactor;
+      // Noise modes (M3-5) and wavetable tones: setToneNo's
+      // wavetable branches all reduce to dSample = trunc(32 * hz)
+      // — the rate op carries the absolute device rate instead of
+      // a sample ratio.
       const hzFor = (midiFloat) => 32.70 * Math.pow(2, (midiFloat - 24) / 12) * detuneFactor;
-      const rateOp = (tick, midiFloat) => curMode >= 3 && curMode <= 5
+      const rateOp = (tick, midiFloat) => (curMode >= 3 && curMode <= 5) || curWave
         ? { tick, type: 'sppcmRate', ch: chan.ch, abs: Math.trunc(32 * hzFor(midiFloat)) }
         : { tick, type: 'sppcmRate', ch: chan.ch, ratio: rateFor(midiFloat) };
       const gliding = ev.glideFrom !== null && ev.glideFrom !== undefined;
@@ -196,7 +209,17 @@ export class SPWDriver {
       }
       if (num !== curNum) {
         curNum = num;
-        ops.push({ tick: ev.tick, type: 'sppcmTone', ch: chan.ch, num, file: pcm.file });
+        if (pcm) {
+          curWave = false;
+          ops.push({ tick: ev.tick, type: 'sppcmTone', ch: chan.ch, num, file: pcm.file });
+        } else if (curMode >= 3 && curMode <= 5) {
+          // Noise mode: changeTone leaves the generated noise
+          // table loaded (no wavetable upload).
+          curWave = false;
+        } else {
+          curWave = true;
+          ops.push({ tick: ev.tick, type: 'sppcmTone', ch: chan.ch, num, file: '@w' + num });
+        }
       }
       ops.push(rateOp(ev.tick, gliding ? ev.glideFrom : (pe ? pe.start64 / 64 : ev.midi)));
       volOp(ev.tick, ev, v127);

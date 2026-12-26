@@ -8,10 +8,10 @@
 // data is an ArrayBuffer (browser) or Buffer (Node) holding the raw
 // .wav / .mpd file bytes.
 
-import { compileMML } from './compiler.js?v=v31';
-import { buildSongOps } from './song-builder.js?v=v31';
-import { decodeSampleFile } from './mpd.js?v=v31';
-import { convertSampleForAdpcm } from './adpcm.js?v=v31';
+import { compileMML } from './compiler.js?v=v32';
+import { buildSongOps } from './song-builder.js?v=v32';
+import { decodeSampleFile } from './mpd.js?v=v32';
+import { convertSampleForAdpcm } from './adpcm.js?v=v32';
 
 // Compile + build. Throws on hard failures; soft problems are in
 // song.diagnostics (unsupported-command counts and notes).
@@ -71,6 +71,19 @@ export function resolveSamples(song, store) {
       missing.push(file);
       status.push({ file, state: 'error', error: e.message });
     }
+  }
+  // @w wavetables (v32): the SPW/SPPCM drivers reference them as
+  // synthetic samples named "@w<n>". The genuine driver uploads
+  // the 32 signed bytes as a 16-bit stereo table (value x 256,
+  // size 32, loop point 0) and plays it at the absolute rate
+  // trunc(32 * hz); here the table becomes a looping sample whose
+  // declared rate is 32 * hz(baseMidi 60) = 8371.2, so the SPW
+  // voice model's ratio playback lands on the same absolute rate
+  // (and the SPPCM device adapter ingests it as a normal sample).
+  for (const [num, wave] of Object.entries(song.waves || {})) {
+    const ch0 = new Float32Array(32), ch1 = new Float32Array(32);
+    for (let i = 0; i < 32; i++) { const v = (wave[i] || 0) / 128; ch0[i] = v; ch1[i] = v; }
+    sampleData['@w' + num] = { ch0, ch1, rate: 8371.2, loop: { start: 0, end: 32 }, bits: 16, chs: 2 };
   }
   // YM2610 (v30): samples referenced by a YM2610 module are
   // converted to ADPCM at load, exactly as the genuine driver

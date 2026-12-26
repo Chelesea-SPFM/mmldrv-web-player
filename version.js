@@ -13,4 +13,4 @@
 // tools/build-public-flat.mjs) MUST use this same string; the
 // build is invoked with it and tools/verify-public-flat.mjs checks
 // that the shipped version.js and the ?v= query agree.
-export const APP_VERSION = 'v31';
+export const APP_VERSION = 'v32';

@@ -9,15 +9,15 @@
 // Ops are dispatched in segments between op timestamps
 // (sample-accurate to the op, rendering in sub-blocks).
 
-import { YM2151Core, YM2608Core } from './fm-core.js?v=v31';
-import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v31';
-import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v31';
-import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v31';
-import { SPWFx } from './spw-fx.js?v=v31';
-import { SPPCMDevice, sppcmNoiseSample } from './sppcm-device.js?v=v31';
-import { OPNBCore } from './opnb-core.js?v=v31';
-import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v31';
-import { QUARTER } from './compiler.js?v=v31';
+import { YM2151Core, YM2608Core } from './fm-core.js?v=v32';
+import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v32';
+import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v32';
+import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v32';
+import { SPWFx } from './spw-fx.js?v=v32';
+import { SPPCMDevice, sppcmNoiseSample } from './sppcm-device.js?v=v32';
+import { OPNBCore } from './opnb-core.js?v=v32';
+import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v32';
+import { QUARTER } from './compiler.js?v=v32';
 
 // SPW rule-D tail fade (seconds), per sample class: after key-off the
 // voice plays out the current sample pass, but under a raised-cosine
@@ -218,16 +218,20 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     // 3.579545 MHz), matching the driver's setToneNo compensation.
     const mk2151 = (clock = 3579545) => kind === 'fmgen' ? new YM2151FmgenCore(fmgenMod, clock) : kind === 'ymfm' ? new YM2151YmfmCore(ymfmMod, clock) : new YM2151Core();
     const mk2608 = () => kind === 'fmgen' ? new YM2608FmgenCore(fmgenMod, 1996800) : kind === 'ymfm' ? new YM2608YmfmCore(ymfmMod, 1996800) : new YM2608Core(1996800);
-    // YM2203 (v30): the OPNA core at clock 7159090 reproduces the
-    // genuine chip exactly — FM f = fnum * 7159090 / (144 * 2^(21-b))
-    // equals the YM2203 hardware f = fnum * 3579545 / (72 * 2^(21-b)),
-    // and its internal PSG runs at 7159090/4 = 1789772.5 Hz, the
-    // genuine YM2203 SSG clock (3579545/2). The JS SSGCore takes
-    // the same 1789772.5. The driver's tables are built at 7159090
-    // (drivers/opn-family.js). No fmgen/ymfm OPN class exists in
-    // the shipped WASM (fmgen 008 ships OPM/OPNA only), so the
-    // register stream is translated onto OPNA — see docs/OPN_OPNB.md.
-    const mk2203 = () => kind === 'fmgen' ? new YM2608FmgenCore(fmgenMod, 1789772.5, 7159090) : kind === 'ymfm' ? new YM2608YmfmCore(ymfmMod, 1789772.5, 7159090) : new YM2608Core(1789772.5, 7159090);
+    // YM2203: clocked EXACTLY like OPNA (core 7987200, SSG
+    // 1996800) — the genuine SCCI2 chain has no native YM2203
+    // device and substitutes a YM2608 device at 7987200 whose
+    // reported YM2203 clock is 3993600; the genuine driver's
+    // 3993600-based tables equal the shared 7987200 tables
+    // (captured o4c: FNUM 618/block 3, SSG TP 477). The v30
+    // model (core 7159090, SSG 1789772.5) kept note pitches but
+    // ran every non-cancelling clock-derived rate (FM EG/LFO,
+    // SSG noise, ES mode-1 envelope period) x0.8963 slow.
+    // Corrected in v32 — see drivers/opn-family.js and
+    // docs/OPN_OPNB.md. No fmgen/ymfm OPN class exists in the
+    // shipped WASM (fmgen 008 ships OPM/OPNA only), so the
+    // register stream is translated onto OPNA.
+    const mk2203 = () => kind === 'fmgen' ? new YM2608FmgenCore(fmgenMod, 1996800, 7987200) : kind === 'ymfm' ? new YM2608YmfmCore(ymfmMod, 1996800, 7987200) : new YM2608Core(1996800, 7987200);
     // YM2610 (v30): FM/SSG are OPNA at 8000000 exactly; ADPCM-A/B
     // are JS voices in the OPNBCore adapter.
     const mk2610fm = () => kind === 'fmgen' ? new YM2608FmgenCore(fmgenMod, 2000000, 8000000) : kind === 'ymfm' ? new YM2608YmfmCore(ymfmMod, 2000000, 8000000) : new YM2608Core(2000000, 8000000);

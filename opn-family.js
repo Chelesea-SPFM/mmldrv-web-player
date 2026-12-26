@@ -3,15 +3,29 @@
 // (mmldrv2src chipdrv/mdldrvYM2203.cpp / mdldrvYM2610.cpp).
 // Spec summary: docs/OPN_OPNB.md.
 //
-// YM2203: FM ch 1-3 are register-identical to OPNA part I (same
-// FreqTbl formula with dFreqBase = chip clock, i.e. the shared
-// table built at clock 7159090 = 2 x 3579545), SSG ch 4-6 delegate
-// to MdlDrvSSG with the SSG table at the same clock (SSG clock =
-// clock/2 on the genuine CreateFreqTbl YM2203 branch, which the
-// shared buildSsgFreqTbl(7159090) reproduces: it divides by
-// clock/4 of the DOUBLED clock = 3579545/2). Pan is a no-op (the
-// chip is mono): fmToneOps writes 0xB4 = 0xC0 so the OPNA core
-// used for playback enables both outputs. No rhythm registers.
+// YM2203: FM ch 1-3 are register-identical to OPNA part I, SSG
+// ch 4-6 delegate to MdlDrvSSG. Clocking (CORRECTED in v32 — the
+// v30 model below was disproved by a genuine register capture):
+// SCCI2 has NO native YM2203 device; getSoundChip(YM2203,
+// 3993600) returns a YM2608 device (infoClock 7987200) whose
+// getSoundChipClock() reports 3993600 (the device's declared
+// YM2203-compatible clock). The genuine driver therefore builds
+// its tables from 3993600 (CreateFreqTbl YM2203 branch:
+// dFreqBase = clock, dSsgFreq = clock/2) — numerically identical
+// to the shared OPNA tables built at 7987200 (base = clock/2,
+// SSG = clock/4) — while the substitute device itself renders at
+// 7987200 (SSG 1996800). Captured genuine values for o4c: FM
+// FNUM 618 / block 3, SSG TP 477 — exactly the 7987200 tables.
+// v30 instead modelled a physical YM2203 at 3579545 (tables at
+// 7159090, core at 7159090/1789772.5): note pitches still came
+// out right (table and core scaled together), but every
+// clock-derived rate that does NOT cancel — FM envelope/LFO
+// rates, SSG noise period, ES mode-1 hardware-envelope period —
+// ran x0.8963 slow (7987200 basis). Running the shared tables
+// and the core at 7987200 reproduces the genuine device exactly.
+// Pan is a no-op (the chip is mono): fmToneOps writes 0xB4 =
+// 0xC0 so the OPNA core used for playback enables both outputs.
+// No rhythm registers.
 //
 // YM2610: FM ch 1-6 and SSG ch 7-9 are exactly OPNA (clock
 // 8000000 — the driver's FreqTbl branch matches the shared tables
@@ -34,13 +48,13 @@
 // adpcm.js) and decoded by the OPNB core adapter (engine/
 // opnb-core.js); the ops below carry file references, like SPW.
 
-import { YM2608Driver } from './ym2608.js?v=v31';
-import { pitchEvents, tremoloSteps } from './ym2151.js?v=v31';
+import { YM2608Driver } from './ym2608.js?v=v32';
+import { pitchEvents, tremoloSteps } from './ym2151.js?v=v32';
 
 export class YM2203Driver extends YM2608Driver {
   constructor(moduleNo) {
     super(moduleNo, {
-      clock: 7159090, fmCount: 3, ssgFirst: 4,
+      clock: 7987200, fmCount: 3, ssgFirst: 4,
       monoPan: true, rhythmAddr: null, diagPrefix: 'ym2203',
     });
   }

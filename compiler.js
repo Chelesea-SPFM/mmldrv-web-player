@@ -275,7 +275,7 @@ function expandLoopsTracked(s, origins, state) {
 
 export function compileMML(text) {
   const song = {
-    title: '', modules: {}, moduleDefs: {}, tones: {}, macros: {}, pcm: {},
+    title: '', modules: {}, moduleDefs: {}, tones: {}, waves: {}, macros: {}, pcm: {},
     groups: {}, tempoMap: [[0, 120]], channels: [],
     diagnostics: { unsupported: {}, notes: [], lineIssues: [] },
   };
@@ -284,6 +284,7 @@ export function compileMML(text) {
   const chanData = new Map(); // "mod:ch" -> {module, ch, parts: [{text, line}]}
   const groupRefs = []; // G-line references, resolved after the parse (groups may be defined later in the file)
   let pendingTone = null; // {num, rows: []}
+  let pendingWave = null; // {num, values: [], line} — @w wavetable (v32)
   const flags = { volSwap: false, octSwap: false, qMode: 0, panMode: 0, tlMode: false };
   const pendingMasks = []; // |m setup-mask specs, resolved once all |M lines are known
 
@@ -300,6 +301,25 @@ export function compileMML(text) {
       song.diagnostics.lineIssues.push({ line: pendingTone.line ?? null, message: `音色 @${pendingTone.num} の定義形式が不正です（数値行 ${rows.length} 行）` });
     }
     pendingTone = null;
+  };
+
+  // @w wavetable definitions (v32, genuine getWaveParamater in
+  // mmlparser.cpp): exactly 32 signed-byte values (-128..127),
+  // read from the token stream after the "@w<n>" line — commas,
+  // spaces and line breaks are all separators, comment and blank
+  // lines are skipped. Fewer than 32 values before the next
+  // construct is a hard error in the genuine parser; here it is a
+  // line diagnostic and the definition is dropped (the channel
+  // then reports the tone as a missing sample, like an undefined
+  // @ tone on an SPW channel).
+  const flushWave = () => {
+    if (!pendingWave) return;
+    if (pendingWave.values.length >= 32) {
+      song.waves[pendingWave.num] = pendingWave.values.slice(0, 32);
+    } else if (pendingWave.values.length > 0) {
+      song.diagnostics.lineIssues.push({ line: pendingWave.line ?? null, message: `波形 @w${pendingWave.num} の値が32個に足りません（${pendingWave.values.length}個）` });
+    }
+    pendingWave = null;
   };
 
   // Point-of-use macro expansion: a channel line is expanded with the
@@ -402,8 +422,24 @@ export function compileMML(text) {
       // definition: the genuine tone reader skips comment and blank
       // lines between parameter rows (getToneParamater's comment in
       // mmlparser.cpp). flushTone() is a no-op when nothing pends.
+      // A pending @w collection likewise continues across them.
       if (!pendingTone) flushTone();
       continue;
+    }
+    if (pendingWave) {
+      // @w value lines consist only of integers, commas and spaces
+      // (negatives included). Anything else ends the collection
+      // and is dispatched normally below.
+      if (/^[-,\d\s]+$/.test(s)) {
+        for (const tok of s.split(/[,\s]+/)) {
+          if (!tok) continue;
+          const v = parseInt(tok, 10);
+          if (Number.isFinite(v)) pendingWave.values.push(Math.max(-128, Math.min(127, v)));
+        }
+        if (pendingWave.values.length >= 32) flushWave();
+        continue;
+      }
+      flushWave();
     }
 
     let m;
@@ -475,6 +511,7 @@ export function compileMML(text) {
     }
     if (s.startsWith('|')) { flushTone(); diag('pipe:' + s.slice(0, 4)); continue; }
 
+    if ((m = s.match(/^@w\s*(\d+)\s*$/))) { flushTone(); flushWave(); pendingWave = { num: +m[1], values: [], line: curLine }; continue; }
     if ((m = s.match(/^@\s*(\d+)\s*$/))) { flushTone(); pendingTone = { num: +m[1], rows: [], line: curLine }; continue; }
     if (pendingTone && /^[\d\s]+$/.test(s)) {
       pendingTone.rows.push(s.split(/\s+/).map(Number));

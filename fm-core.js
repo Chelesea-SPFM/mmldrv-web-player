@@ -353,7 +353,7 @@ export class YM2608Core extends FMCoreBase {
     this.fnum = new Array(6).fill(0); this.block = new Array(6).fill(4);
     this.ssg = new SSGCore(ssgClock);
     this.keyCode = [0, 1, 2, 4, 5, 6];
-    this.clock = clock; // chip clock (YM2203 runs this core at 7159090 via the OPNA layout)
+    this.clock = clock; // chip clock (YM2203 also runs at 7987200: the genuine SCCI2 substitute device is an OPNA — v32)
     this._balFm = 1; this._balSsg = 1; // user FM/SSG balance (v30)
     this._fL = new Float32Array(0); this._fR = new Float32Array(0);
   }
