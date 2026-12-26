@@ -70,7 +70,7 @@
 // so the three protocols can never interleave, and versioned
 // for the same stale-cache reason as the others.
 
-import { APP_VERSION } from './version.js?v=v26';
+import { APP_VERSION } from './version.js?v=v27';
 
 export const PLAYER_REMOTE_MODULE_VERSION = APP_VERSION;
 

@@ -8,9 +8,9 @@
 // data is an ArrayBuffer (browser) or Buffer (Node) holding the raw
 // .wav / .mpd file bytes.
 
-import { compileMML } from './compiler.js?v=v26';
-import { buildSongOps } from './song-builder.js?v=v26';
-import { decodeSampleFile } from './mpd.js?v=v26';
+import { compileMML } from './compiler.js?v=v27';
+import { buildSongOps } from './song-builder.js?v=v27';
+import { decodeSampleFile } from './mpd.js?v=v27';
 
 // Compile + build. Throws on hard failures; soft problems are in
 // song.diagnostics (unsupported-command counts and notes).

@@ -241,6 +241,10 @@ body.popupPlayer #playerPopupSection{display:block;flex:1 1 auto;margin:0;border
    sit on their own selection color and stay readable. */
 #mmlText::selection{background:transparent;color:transparent}
 .ed-sel{background:rgb(40,80,140)}
+/* Play-along follow (v27): the backdrop paints the currently
+   sounding notes' source ranges amber, under the selection. */
+.ed-play{background:rgba(255,180,84,.38)}
+.follow-toggle{font-size:12px;color:var(--sub);display:inline-flex;align-items:center;gap:4px}
 #mmlText::placeholder{color:#667}
 .fsBtn.on{background:var(--accent);color:#20101a;font-weight:700}
 /* ---- find / replace panel ----
@@ -298,7 +302,7 @@ ul.samples li{padding:2px 0}
 <div class="console">
 <div class="cbar">
 <span class="cdot" style="background:#ff5f57"></span><span class="cdot" style="background:#febc2e"></span><span class="cdot" style="background:#28c840"></span>
-<span class="cbrand"><b>MMLDRV</b> PLAYER <span class="cver" id="appVersion">v26</span> — fmgen engine</span>
+<span class="cbrand"><b>MMLDRV</b> PLAYER <span class="cver" id="appVersion">v27</span> — fmgen engine</span>
 </div>
 <div class="deck">
 <div class="deck-main">
@@ -358,17 +362,6 @@ ul.samples li{padding:2px 0}
 </div>
 </div>
 <div class="row" style="margin-top:8px"><span id="status" class="note">曲を読み込んでください</span></div>
-<div class="mix-head"><span class="label">Module Mixer — モジュール別音量</span></div>
-<div class="note" style="margin-bottom:4px">基準バランスからの調整量です。プリセット曲は検証済みバランス、貼り付け／ファイルのMMLは等倍が基準。再生中の変更も即反映されます。M = ミュート、S = ソロ（このセッション限り）。調整量は曲ごとにこのブラウザへ自動保存され、次に同じ曲を読み込むと戻ります。上げすぎると音が割れることがあります</div>
-<div id="moduleGains"><span class="note">曲を読み込むとモジュールごとに調整できます</span></div>
-<div class="mgain master">
-<span class="mgain-name">MASTER</span>
-<input type="range" id="vol" min="0" max="100" value="100">
-<span class="mgain-val" id="volVal">100%</span>
-<span></span><span></span>
-<div class="mgain-meter"><i id="masterMeter"></i></div>
-</div>
-<button id="resetGains">バランスをリセット</button>
 <pre id="log"></pre>
 </section>
 
@@ -389,6 +382,7 @@ ul.samples li{padding:2px 0}
 <button id="openFind">検索 (Ctrl+F)</button>
 <button id="openReplace">置換 (Ctrl+H)</button>
 <button id="popoutEditor">別窓で開く</button>
+<label class="follow-toggle"><input type="checkbox" id="followToggle" checked> 追っかけ再生</label>
 <span class="note">Ctrl+Enter: 読み込んで再生 ／ Tab: タブ挿入（幅4）／ F3: 次を検索・Shift+F3: 前を検索 ／ 色分け・行番号は純正mmldrv2付属エディタ準拠</span>
 </div>
 <div id="findPanel" style="display:none">
@@ -450,6 +444,20 @@ ul.samples li{padding:2px 0}
 <h2>曲情報・診断</h2>
 <div id="songInfo" class="note">まだ曲が読み込まれていません</div>
 <div id="diag"></div>
+</section>
+
+<section id="mixerSection">
+<div class="mix-head"><span class="label">Module Mixer — モジュール別音量</span></div>
+<div class="note" style="margin-bottom:4px">基準バランスからの調整量です。プリセット曲は検証済みバランス、貼り付け／ファイルのMMLは等倍が基準。再生中の変更も即反映されます。M = ミュート、S = ソロ（このセッション限り）。調整量は曲ごとにこのブラウザへ自動保存され、次に同じ曲を読み込むと戻ります。上げすぎると音が割れることがあります</div>
+<div id="moduleGains"><span class="note">曲を読み込むとモジュールごとに調整できます</span></div>
+<div class="mgain master">
+<span class="mgain-name">MASTER</span>
+<input type="range" id="vol" min="0" max="100" value="100">
+<span class="mgain-val" id="volVal">100%</span>
+<span></span><span></span>
+<div class="mgain-meter"><i id="masterMeter"></i></div>
+</div>
+<button id="resetGains">バランスをリセット</button>
 </section>
 
 </div>
@@ -599,6 +607,9 @@ window.addEventListener('load', () => {
         const playerText = await get(dir + 'player-remote.js' + q);
         if (!playerText.includes('PLAYER_REMOTE_MODULE_VERSION')
           || !playerText.includes('version.js' + q)) stale.push('player-remote.js');
+        const followText = await get(dir + 'follow.js' + q);
+        if (!followText.includes('FOLLOW_MODULE_VERSION')
+          || !followText.includes('version.js' + q)) stale.push('follow.js');
         const verText = await get(dir + 'version.js' + q);
         if (!verText.includes("APP_VERSION = '" + expected + "'")) stale.push('version.js');
         if (!stale.length) return;
@@ -615,5 +626,5 @@ window.addEventListener('load', () => {
   }, 300);
 });
 </script>
-<script type="module" src="app.js?v=v26"></script>
+<script type="module" src="app.js?v=v27"></script>
 </body></html>

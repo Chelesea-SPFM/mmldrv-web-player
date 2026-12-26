@@ -8,6 +8,13 @@
 //   point-of-use semantics: channel lines are macro-expanded with the
 //   definitions in effect at their file position, so a redefinition only
 //   affects later lines), P PCM loads, import (recorded, unresolved),
+// v27: note events also carry their source span (absolute character
+// offsets into the original text) as NON-ENUMERABLE srcStart/srcEnd
+// properties, for the editor's play-along highlight (src/follow.js).
+// Non-enumerable on purpose: JSON fingerprints of the compile output
+// (tools/compile-fingerprint.mjs) and every deep-equal check see the
+// exact same event objects as before — positions are metadata only
+// and never change a tick, an op or a sound.
 //   channel lines M<mod>:<chs> / G<grp>:, notes/rests with lengths
 //   (divisor, %ticks, and bare >=100 = ticks, dots, ^ extensions),
 //   & ties, [ ]n loops with / escape, \ (U+00A5) loop point,
@@ -181,6 +188,91 @@ function expandLoops(s, state) {
   return out;
 }
 
+// ---------- source-position tracking (v27) ----------
+// A parallel "origins" array is carried alongside the text through
+// every expansion stage: origins[k] is the absolute character offset
+// in the ORIGINAL MML text that produced character k of the working
+// string, or -1 for characters an expansion synthesized (the 'l<n> '
+// re-emitted at loop repetitions, macro reference digits, ...).
+// The tracked expansions below are literal transcriptions of the
+// untracked ones; compileChannel cross-checks their output text
+// against the untracked result and drops the origins (never the
+// music) if they ever disagree.
+function rangeOrigins(start, len) {
+  const o = new Array(len);
+  for (let k = 0; k < len; k++) o[k] = start + k;
+  return o;
+}
+function syntheticOrigins(len) {
+  return new Array(len).fill(-1);
+}
+// Attach a source span to a note event as non-enumerable, writable
+// properties (writable so a tie merge can extend srcEnd in place).
+function setSrcPos(ev, start, end) {
+  if (start === null || start === undefined || end === null || end === undefined || end <= start) return;
+  Object.defineProperty(ev, 'srcStart', { value: start, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(ev, 'srcEnd', { value: end, writable: true, enumerable: false, configurable: true });
+}
+// Tracked twin of expandLoops (same state threading, same output).
+function expandLoopsTracked(s, origins, state) {
+  state = state || { len: 4 };
+  let out = '', i = 0;
+  const outO = [];
+  const pushText = (t, o) => { out += t; for (let k = 0; k < o.length; k++) outO.push(o[k]); };
+  while (i < s.length) {
+    if (s[i] === '[') {
+      let depth = 1, j = i + 1;
+      while (j < s.length && depth > 0) {
+        if (s[j] === '[') depth++;
+        else if (s[j] === ']') depth--;
+        j++;
+      }
+      const inner = s.slice(i + 1, j - 1);
+      const innerO = origins.slice(i + 1, j - 1);
+      let num = '';
+      while (j < s.length && (s[j] === ' ' || s[j] === '\t')) j++;
+      while (j < s.length && /[0-9]/.test(s[j])) num += s[j++];
+      const count = num ? parseInt(num, 10) : 2;
+      let esc = -1, d = 0;
+      for (let k = 0; k < inner.length; k++) {
+        if (inner[k] === '[') d++;
+        else if (inner[k] === ']') d--;
+        else if (inner[k] === '/' && d === 0) { esc = k; break; }
+      }
+      const head = esc >= 0 ? inner.slice(0, esc) : inner;
+      const headO = esc >= 0 ? innerO.slice(0, esc) : innerO;
+      const tail = esc >= 0 ? inner.slice(esc + 1) : '';
+      const tailO = esc >= 0 ? innerO.slice(esc + 1) : [];
+      const lenAtOpen = state.len;
+      for (let n = 0; n < count; n++) {
+        if (n > 0) {
+          const ins = 'l' + lenAtOpen + ' ';
+          pushText(ins, syntheticOrigins(ins.length));
+          state.len = lenAtOpen;
+        }
+        const rh = expandLoopsTracked(head, headO, state);
+        pushText(rh.text, rh.origins);
+        if (n < count - 1) {
+          const rt = expandLoopsTracked(tail, tailO, state);
+          pushText(rt.text, rt.origins);
+        }
+      }
+      i = j;
+    } else if (s[i] === ']') { i++; }
+    else {
+      if (s[i] === 'l') {
+        let k = i + 1;
+        while (k < s.length && (s[k] === ' ' || s[k] === '\t')) k++;
+        let num = '';
+        while (k < s.length && /[0-9]/.test(s[k])) num += s[k++];
+        if (num) state.len = parseInt(num, 10);
+      }
+      out += s[i]; outO.push(origins[i]); i++;
+    }
+  }
+  return { text: out, origins: outO };
+}
+
 export function compileMML(text) {
   const song = {
     title: '', modules: {}, moduleDefs: {}, tones: {}, macros: {}, pcm: {},
@@ -229,6 +321,34 @@ export function compileMML(text) {
       return expandMacrosAtUse(song.macros[num], depth + 1);
     });
   };
+  // Tracked twin of expandMacrosAtUse (v27): same expansion, but
+  // carries the origins array alongside. It never calls diag (the
+  // untracked pass already did) and returns null when a macro in
+  // the chain has no recorded origins, so the caller can drop the
+  // positions for that line instead of guessing.
+  const macroOrigins = new Map(); // num -> origins of the CURRENT body (point-of-use)
+  const expandMacrosAtUseTracked = (str, origins, depth = 0) => {
+    if (depth > 16) return { text: str, origins };
+    const re = /!(\d+)/g;
+    let out = '', last = 0, mm;
+    const outO = [];
+    const pushRange = (a, b) => { out += str.slice(a, b); for (let k = a; k < b; k++) outO.push(origins[k]); };
+    while ((mm = re.exec(str))) {
+      pushRange(last, mm.index);
+      const num = mm[1];
+      if (song.macros[num] !== undefined) {
+        const mo = macroOrigins.get(num);
+        if (!mo || mo.length !== song.macros[num].length) return null;
+        const sub = expandMacrosAtUseTracked(song.macros[num], mo, depth + 1);
+        if (!sub) return null;
+        out += sub.text;
+        for (let k = 0; k < sub.origins.length; k++) outO.push(sub.origins[k]);
+      }
+      last = mm.index + mm[0].length;
+    }
+    pushRange(last, str.length);
+    return { text: out, origins: outO };
+  };
 
   // Line numbers are tracked so that (a) any hard error thrown while
   // handling a line carries its 1-based source line (err.line), in the
@@ -246,8 +366,14 @@ export function compileMML(text) {
   // the trail byte of a Shift_JIS kanji (file(1) misreports it as a
   // "NEL line terminator"), and after Shift_JIS decoding it never
   // surfaces as U+0085. See docs/WHITESPACE_AUDIT.md.
-  for (const rawLine of text.split(/\r\n|\r|\n/)) {
+  const rawLines = text.split(/\r\n|\r|\n/);
+  // Absolute offset of each line's first character (v27 position
+  // tracking); boundaries mirror the split above exactly.
+  const lineStarts = [0];
+  { const re = /\r\n|\r|\n/g; let mm; while ((mm = re.exec(text))) lineStarts.push(mm.index + mm[0].length); }
+  for (const rawLine of rawLines) {
     curLine++;
+    const lineAbs = lineStarts[curLine - 1];
     let line = rawLine;
     // Genuine comment rule: in the streaming parser, ' and // both
     // start a comment that runs to the end of the line, at ANY
@@ -265,6 +391,10 @@ export function compileMML(text) {
       line = line.slice(0, cut);
     }
     const s = line.trim();
+    // Absolute offset of s within the original text (v27): `line`
+    // is a prefix of rawLine (comment cut only shortens the tail),
+    // so only the leading whitespace trim shifts the start.
+    const sAbs = lineAbs + (line.length - line.trimStart().length);
     if (!s) {
       // Blank / comment-only lines do NOT terminate a tone
       // definition: the genuine tone reader skips comment and blank
@@ -350,7 +480,15 @@ export function compileMML(text) {
     }
     flushTone();
 
-    if ((m = s.match(/^!(\d+)\s*(.*)$/))) { song.macros[m[1]] = m[2] || ''; continue; } // redefinition replaces the body for SUBSEQUENT lines (point-of-use)
+    if ((m = s.match(/^!(\d+)\s*(.*)$/))) { // redefinition replaces the body for SUBSEQUENT lines (point-of-use)
+      const mbody = m[2] || '';
+      song.macros[m[1]] = mbody;
+      // v27: remember where the body lives in the source (it is the
+      // tail of s) so notes expanded from it can point back at the
+      // DEFINITION site — the only place the token physically is.
+      macroOrigins.set(m[1], rangeOrigins(sAbs + (s.length - mbody.length), mbody.length));
+      continue;
+    }
     // genuine getPcmFileName() calls skipSpace() after the module
     // number, after each comma and after the PCM number, so
     // "P5, 1,o5c,,pcm\01-kick.wav" (space after a comma) is legal
@@ -372,6 +510,16 @@ export function compileMML(text) {
 
     if ((m = s.match(/^([MG])\s*(\d+)\s*:\s*(\d+(?:\s*,\s*\d+)*)\s*(.*)$/))) {
       const body = expandMacrosAtUse(m[4] || ''); // point-of-use macro semantics (see above)
+      // v27: the tracked twin expansion must reproduce `body`
+      // exactly; if it cannot (or disagrees), this line simply
+      // carries no positions — the compiled music is untouched.
+      let bodyOrigins = null;
+      {
+        const rawBody = m[4] || '';
+        const tracked = expandMacrosAtUseTracked(rawBody,
+          rangeOrigins(sAbs + (s.length - rawBody.length), rawBody.length));
+        if (tracked && tracked.text === body) bodyOrigins = tracked.origins;
+      }
       let targets = [];
       if (m[1] === 'M') targets = m[3].split(',').map(ch => ({ module: +m[2], ch: +ch }));
       else {
@@ -381,7 +529,7 @@ export function compileMML(text) {
       for (const t of targets) {
         const key = t.module + ':' + t.ch;
         if (!chanData.has(key)) chanData.set(key, { module: t.module, ch: t.ch, parts: [] });
-        chanData.get(key).parts.push({ text: body, line: curLine });
+        chanData.get(key).parts.push({ text: body, line: curLine, origins: bodyOrigins });
       }
       continue;
     }
@@ -447,7 +595,17 @@ export function compileMML(text) {
     ch.maskedInit = !!((song.masks || {})[ch.module] || []).includes(ch.ch);
     let evs;
     try {
-      evs = compileChannel(ch.parts.map(p => p.text).join(''), song, diag, chanType); // channel stream is continuous across lines (ties can cross line breaks)
+      // v27: join the parts' origins in lockstep with their texts.
+      // All-or-nothing per channel: one untracked part drops the
+      // whole channel's positions (the music is unaffected either
+      // way). macroOrigins is passed as the FINAL table, matching
+      // the forward-reference expansion inside compileChannel.
+      let joinedOrigins = null;
+      if (ch.parts.length && ch.parts.every(p => p.origins)) {
+        joinedOrigins = [];
+        for (const p of ch.parts) joinedOrigins = joinedOrigins.concat(p.origins);
+      }
+      evs = compileChannel(ch.parts.map(p => p.text).join(''), song, diag, chanType, joinedOrigins, macroOrigins); // channel stream is continuous across lines (ties can cross line breaks)
     } catch (e) {
       // Token-level errors cannot be attributed to an exact line (the
       // stream is macro/loop-expanded), so use the channel's first
@@ -503,7 +661,7 @@ export function compileMML(text) {
   return song;
 }
 
-function compileChannel(src, song, diag, chanType) {
+function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc = null) {
   const events = [];
   const flags = song.flags || {};
   const st = {
@@ -528,7 +686,14 @@ function compileChannel(src, song, diag, chanType) {
     envOff: false, // ES turns the soft envelope off (bEnv = false) until the next E
     envInt: 20,
   };
+  // v27 position tracking: `o` is the origins array parallel to
+  // the working string `s`. Each expansion stage runs its tracked
+  // twin alongside; the twin's text must equal the untracked
+  // result, otherwise the origins are dropped for this channel
+  // (positions are best-effort metadata — the music never is).
+  let o = srcOrigins;
   let s = expandLoops(src);
+  if (o) { const r = expandLoopsTracked(src, o); if (r.text === s) o = r.origins; else o = null; }
 
   // macro expansion (textual, recursive)
   const expandMacros = (str, depth) => {
@@ -538,9 +703,52 @@ function compileChannel(src, song, diag, chanType) {
       return expandMacros(song.macros[num], depth + 1);
     });
   };
-  s = expandMacros(s, 0);
+  // Tracked twin of expandMacros: quiet (the untracked pass owns
+  // the diagnostics) and null-returning when a macro in the chain
+  // has no recorded origins.
+  const expandMacrosTracked = (str, origins, depth) => {
+    if (depth > 16) return { text: str, origins };
+    const re = /!(\d+)/g;
+    let out = '', last = 0, mm;
+    const outO = [];
+    const pushRange = (a, b) => { out += str.slice(a, b); for (let k = a; k < b; k++) outO.push(origins[k]); };
+    while ((mm = re.exec(str))) {
+      pushRange(last, mm.index);
+      const num = mm[1];
+      if (song.macros[num] !== undefined) {
+        const mo = macroSrc ? macroSrc.get(num) : null;
+        if (!mo || mo.length !== song.macros[num].length) return null;
+        const sub = expandMacrosTracked(song.macros[num], mo, depth + 1);
+        if (!sub) return null;
+        out += sub.text;
+        for (let k = 0; k < sub.origins.length; k++) outO.push(sub.origins[k]);
+      }
+      last = mm.index + mm[0].length;
+    }
+    pushRange(last, str.length);
+    return { text: out, origins: outO };
+  };
+  {
+    const expanded = expandMacros(s, 0);
+    if (o) { const r = expandMacrosTracked(s, o, 0); if (r && r.text === expanded) o = r.origins; else o = null; }
+    s = expanded;
+  }
   // macros may contain [ ] loops of their own
-  s = expandLoops(s);
+  {
+    const expanded = expandLoops(s);
+    if (o) { const r = expandLoopsTracked(s, o); if (r.text === expanded) o = r.origins; else o = null; }
+    s = expanded;
+  }
+  // The source span covered by working-string indices [a, b), or
+  // null when none of them map back to the original text.
+  const spanOf = (a, b) => {
+    if (!o) return null;
+    let st0 = -1, en0 = -1;
+    for (let k = a; k < b && k < o.length; k++) {
+      if (o[k] >= 0) { if (st0 < 0) st0 = o[k]; en0 = o[k]; }
+    }
+    return st0 < 0 ? null : { start: st0, end: en0 + 1 };
+  };
 
   let i = 0;
   const skipSp = () => { while (i < s.length && (s[i] === ' ' || s[i] === '\t')) i++; };
@@ -652,6 +860,9 @@ function compileChannel(src, song, diag, chanType) {
     if (st.envInt !== 20) ev.envInt = st.envInt;
     if (st.spEnv) ev.spEnv = st.spEnv;
     if (st.envOff) ev.env = null;
+    // v27: source span (non-enumerable; see setSrcPos) for the
+    // editor's play-along highlight.
+    if (opts.srcStart !== undefined && opts.srcStart !== null) setSrcPos(ev, opts.srcStart, opts.srcEnd);
     events.push(ev);
     st.prevMidi = midiFloat;
   };
@@ -667,6 +878,7 @@ function compileChannel(src, song, diag, chanType) {
     if (c === '[' || c === ']' || c === ':') { i++; continue; } // ':' = chord separator (MIDI-only in this dialect; notes here are single)
 
     if ('abcdefg'.includes(c) || c === 'r') {
+      const noteIdx = i; // v27: span starts at the note letter
       i++;
       // Genuine getTone(): skipSpace() between the note name and the
       // accidental, so "c +4" is legal there (and now here).
@@ -680,6 +892,11 @@ function compileChannel(src, song, diag, chanType) {
       let dur;
       if (pct !== null) { while (s[i] === '.') i++; dur = pct; } // source getLength: dots after a % length are ignored (not dotted)
       else dur = noteDuration();
+      // v27: the head token ends here (letter + accidental + length,
+      // ^ extensions included via noteDuration). Chord extras after
+      // ':' are separate tones that never sound on the supported
+      // chips, so they stay outside the span.
+      const noteSpan = spanOf(noteIdx, i);
       const isRest = c === 'r';
       // Chord (genuine mmlParse note case): after the head tone,
       // each ':' introduces another tone with its own octave-shift
@@ -730,10 +947,13 @@ function compileChannel(src, song, diag, chanType) {
           // shortened tied notes: q6 48+48 gave 72 instead of 84).
           pendingTie.gate = pendingTie.dur + gateOf(dur);
           pendingTie.dur += dur;
+          // v27: the merged event's span grows to cover this final
+          // segment too (its start stays at the first segment).
+          if (noteSpan && pendingTie.srcStart !== undefined) pendingTie.srcEnd = noteSpan.end;
           if (!tied) flushTie();
         } else {
           flushTie();
-          emitNote(midi, dur);
+          emitNote(midi, dur, noteSpan ? { srcStart: noteSpan.start, srcEnd: noteSpan.end } : {});
           const ev = events[events.length - 1];
           if (tied) { events.pop(); pendingTie = ev; }
         }
@@ -749,6 +969,9 @@ function compileChannel(src, song, diag, chanType) {
     if (c === '{') { // portamento {o4c4 o5c}
       const j = s.indexOf('}', i);
       if (j < 0) { i++; continue; }
+      // v27: the whole { } group is one TONE token — its span is
+      // the group, '{' through '}'.
+      const braceSpan = spanOf(i, j + 1);
       const inner = s.slice(i + 1, j);
       i = j + 1;
       // parse inner notes with a mini state machine
@@ -835,14 +1058,17 @@ function compileChannel(src, song, diag, chanType) {
         if (pendingTie && pendingTie.midi === notes[0].midi && pendingTie.glideFrom == null) {
           const pre = pendingTie;
           emitNote(notes[notes.length - 1].midi, pre.dur + total,
-            { glideFrom: notes[0].midi, glideTicks: total, glideDelayTicks: pre.dur });
+            { glideFrom: notes[0].midi, glideTicks: total, glideDelayTicks: pre.dur,
+              ...(braceSpan ? { srcStart: braceSpan.start, srcEnd: braceSpan.end } : {}) });
           const ev = events[events.length - 1];
           ev.tick = pre.tick;
           ev.gate = pre.dur + gateOf(total);
           pendingTie = null;
         } else {
           flushTie();
-          emitNote(notes[notes.length - 1].midi, total, { glideFrom: notes[0].midi, glideTicks: total });
+          emitNote(notes[notes.length - 1].midi, total,
+            { glideFrom: notes[0].midi, glideTicks: total,
+              ...(braceSpan ? { srcStart: braceSpan.start, srcEnd: braceSpan.end } : {}) });
         }
         let k = i; while (s[k] === ' ' || s[k] === '\t') k++;
         if (s[k] === '&') { pendingTie = events.pop(); pendingTie.tieOut = true; i = k + 1; } // {..} &note tie (space allowed): the original parser decides TONE_POL_REP by this '&' alone, even if the tie target turns out to be a rest or another {} group; drivers read ev.tieOut (see glideSteps in drivers/ym2151.js)

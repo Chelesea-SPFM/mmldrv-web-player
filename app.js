@@ -14,21 +14,23 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v26';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v26';
-import { highlightText, markSelection } from './editor-highlight.js?v=v26';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v26';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v26';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v26';
-import * as playerRemoteModule from './player-remote.js?v=v26';
-import { APP_VERSION } from './version.js?v=v26';
-import { mixGainsFor } from './mix-gains.js?v=v26';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v26';
-import { encodeSjis } from './sjis-encode.js?v=v26';
-import { createStoreZip } from './zip-store.js?v=v26';
-import { loadSongGains, saveSongGains } from './gain-store.js?v=v26';
-import * as wavExportModule from './wav-export.js?v=v26';
-import * as videoExportModule from './video-export.js?v=v26';
+import { tickToSec } from './compiler.js?v=v27';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v27';
+import { highlightText, markSelection } from './editor-highlight.js?v=v27';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v27';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v27';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v27';
+import * as playerRemoteModule from './player-remote.js?v=v27';
+import { APP_VERSION } from './version.js?v=v27';
+import { mixGainsFor } from './mix-gains.js?v=v27';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v27';
+import { encodeSjis } from './sjis-encode.js?v=v27';
+import { createStoreZip } from './zip-store.js?v=v27';
+import { loadSongGains, saveSongGains } from './gain-store.js?v=v27';
+import * as wavExportModule from './wav-export.js?v=v27';
+import * as videoExportModule from './video-export.js?v=v27';
+import * as followModule from './follow.js?v=v27';
+import * as editorHighlightModule from './editor-highlight.js?v=v27';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -361,11 +363,15 @@ function renderEditor() {
   // backdrop, hiding the glyphs under an opaque block. Marking the
   // selected segments in the backdrop keeps the characters visible
   // on the selection color, like the genuine editor.
-  const hl = markSelection(highlightText(ta.value), ta.selectionStart ?? 0, ta.selectionEnd ?? 0);
+  let hl = markSelection(highlightText(ta.value), ta.selectionStart ?? 0, ta.selectionEnd ?? 0);
+  // Play-along follow ranges (v27) paint on the same backdrop,
+  // under the selection logic's flags (markRanges preserves sel).
+  if (followRanges.length && typeof editorHighlightModule.markRanges === 'function')
+    hl = editorHighlightModule.markRanges(hl, followRanges);
   gutterInnerEl.innerHTML = lines.map((_, i) => `<div class="gnum">${i + 1}</div>`).join('');
   backdropCodeEl.innerHTML = hl.map(segs =>
     '<div class="bl">' + segs.map(s => {
-      const cls = [s.cls ? `tk-${s.cls}` : '', s.sel ? 'ed-sel' : ''].filter(Boolean).join(' ');
+      const cls = [s.cls ? `tk-${s.cls}` : '', s.sel ? 'ed-sel' : '', s.play ? 'ed-play' : ''].filter(Boolean).join(' ');
       return cls ? `<span class="${cls}">${escHtml(s.text)}</span>` : escHtml(s.text);
     }).join('') + '</div>'
   ).join('');
@@ -385,6 +391,105 @@ function clearEditorMarks() {
   edErrorLine = null;
   edIssueLines = new Set();
   applyEditorMarks();
+}
+// ---------- play-along follow (v27) ----------
+// While a song plays, the source ranges of the notes sounding
+// right now are painted on the editor backdrop (.ed-play) and the
+// editor scrolls to keep the first sounding line in view. The
+// position -> ranges maths lives in src/follow.js (pure); the
+// compiler records the note spans. Follow is active only while
+// the editor still holds the exact text that was loaded — any
+// edit suspends it (positions would shift) until the next load.
+// Generation guard (v19 pattern): a namespace import, so a stale
+// follow.js degrades to a warning + no follow instead of failing
+// the module graph at link time.
+function followStale() {
+  return followModule.FOLLOW_MODULE_VERSION !== APP_VERSION
+    || typeof followModule.buildFollowIndex !== 'function'
+    || typeof followModule.followRangesAt !== 'function'
+    || typeof editorHighlightModule.markRanges !== 'function';
+}
+let followIndex = null;     // follow.js index of the loaded song (main page)
+let followEditorText = null; // ta.value snapshot the index was built against
+let followRanges = [];      // currently painted [start, end) ranges
+let followKey = '';         // signature of followRanges (change detection)
+function followWanted() {
+  if (followStale()) return false;
+  const tgl = $('followToggle');
+  return !tgl || tgl.checked;
+}
+function setFollowRanges(ranges, firstLine) {
+  const key = ranges.map(r => r[0] + '-' + r[1]).join(',');
+  if (key === followKey) return;
+  followKey = key;
+  followRanges = ranges;
+  queueRenderEditor();
+  if (ranges.length && firstLine) scrollEditorToLine(firstLine);
+}
+// Keep a 1-based line visible: no scroll while it is on screen;
+// when it leaves the view, bring it to about a third from the
+// top (the least jump that keeps the following lines in view).
+function scrollEditorToLine(line1) {
+  const lh = edFontPx * 1.5; // --edlh is calc(var(--edfs) * 1.5)
+  const top = (line1 - 1) * lh;
+  const viewTop = ta.scrollTop, viewBottom = viewTop + ta.clientHeight;
+  if (top >= viewTop && top + lh <= viewBottom) return;
+  ta.scrollTop = Math.max(0, top - ta.clientHeight / 3);
+  syncEditorScroll();
+}
+// Main page driver: called from the rAF visual loop with the
+// same progress-local tick the channel monitor uses.
+function updateFollow(tick, loops) {
+  if (!followIndex || !followWanted() || ta.value !== followEditorText) {
+    if (followKey) setFollowRanges([], null);
+    return;
+  }
+  const r = followModule.followRangesAt(followIndex, tick, loops);
+  setFollowRanges(r.ranges, r.firstLine);
+}
+// Editor pop-out driver (v27): the pop-out has no engine, so it
+// rides the player pop-out protocol (src/player-remote.js) — the
+// hub's state broadcasts say WHICH song is playing and its ticks
+// carry the position (tick + loopCount). The pop-out compiles
+// its own (synced) editor text locally, purely for positions,
+// and follows only when that compile's totalTicks matches the
+// hub's song — a different or half-edited text never lights up.
+// Compiles are cached per text and deferred until the text has
+// been stable for a moment, so typing never recompiles per tick.
+let followRemote = null;    // player-protocol listener (editor pop-out only)
+let popupFollowState = null;
+let popupFollowText = null;
+let popupFollowIndex = null;
+let popupFollowEditAt = 0;
+function popupIndexFor(text) {
+  if (popupFollowText === text) return popupFollowIndex;
+  if (performance.now() - popupFollowEditAt < 600) return null; // let typing settle
+  popupFollowText = text;
+  popupFollowIndex = null;
+  if (followStale()) return null;
+  try {
+    const compiled = compileSong(text);
+    popupFollowIndex = followModule.buildFollowIndex(compiled.song, compiled.built, text, text);
+  } catch { popupFollowIndex = null; }
+  return popupFollowIndex;
+}
+function onPopupFollowState(state) {
+  popupFollowState = state;
+  if (!state || !state.playing) setFollowRanges([], null);
+}
+function onPopupFollowTick(msg) {
+  const st = popupFollowState;
+  if (!st || !st.playing || !st.song || !followWanted()) {
+    if (followKey) setFollowRanges([], null);
+    return;
+  }
+  const idx = popupIndexFor(ta.value);
+  if (!idx || idx.totalTicks !== st.song.totalTicks) {
+    if (followKey) setFollowRanges([], null);
+    return;
+  }
+  const r = followModule.followRangesAt(idx, msg.tick | 0, msg.loopCount | 0);
+  setFollowRanges(r.ranges, r.firstLine);
 }
 // Mirror of the genuine editor's error behaviour: red marker on the
 // error line + GoTo that line (scroll & select it).
@@ -409,6 +514,7 @@ function gotoEditorLine(line) {
 }
 ta.addEventListener('scroll', syncEditorScroll);
 ta.addEventListener('input', () => {
+  popupFollowEditAt = performance.now(); // v27: pop-out follow recompiles only after edits settle
   // Editing invalidates compile-time marks (positions may shift).
   if (edErrorLine !== null || edIssueLines.size) { edErrorLine = null; edIssueLines = new Set(); }
   // ...and any find/replace match positions.
@@ -671,6 +777,7 @@ function applyRemoteEditorState(s) {
     renderEditorFileName();
   }
   if (s.text === ta.value) return;
+  popupFollowEditAt = performance.now(); // v27: see the input listener
   const caret = Math.min(ta.selectionStart, s.text.length);
   ta.value = s.text;
   try { ta.setSelectionRange(caret, caret); } catch { /* popup not focused etc. */ }
@@ -704,6 +811,11 @@ try {
   editorSync = null;
   log('⚠ 別窓との同期を開始できませんでした: ' + e.message);
 }
+wire('followToggle', 'change', () => {
+  // v27: turning follow off clears the painted ranges at once;
+  // turning it back on resumes from the next visual-loop tick.
+  if (!followWanted()) setFollowRanges([], null);
+});
 wire('popoutEditor', 'click', () => {
   if (IS_POPUP) return; // hidden in pop-out mode; never nest
   let w = null;
@@ -1299,6 +1411,17 @@ try {
         // page when this one is hidden); answer promptly.
         onSample: () => maybeBroadcastPlayerTick(true),
       });
+    } else if (IS_POPUP && !followStale()) {
+      // v27: the editor pop-out follows playback by listening to
+      // the hub's player-protocol broadcasts (state + ticks). It
+      // never sends on this channel beyond the protocol hello.
+      followRemote = playerRemoteModule.createPlayerRemote({
+        channel: pbc,
+        clientId: `editor-follow:${Math.random().toString(36).slice(2)}`,
+        onState: onPopupFollowState,
+        onTick: onPopupFollowTick,
+      });
+      followRemote.requestState();
     }
   } else if (IS_PLAYER_POPUP) {
     setPpStatus(playerRemoteStale()
@@ -1316,6 +1439,10 @@ try {
 // at startup instead of letting the pop-out fail silently.
 if (playerRemoteStale()) {
   log(`⚠ プレイヤー別窓モジュールが古い版です（このページは ${APP_VERSION}、モジュールは ${playerRemoteModule.PLAYER_REMOTE_MODULE_VERSION || '不明'}）。全ファイルをアップロードし直し、Ctrl+Shift+R で再読み込みしてください`);
+}
+// Same generation report for the follow module (v27).
+if (followStale()) {
+  log(`⚠ 追っかけ再生モジュールが古い版です（このページは ${APP_VERSION}、モジュールは ${followModule.FOLLOW_MODULE_VERSION || '不明'}）。全ファイルをアップロードし直し、Ctrl+Shift+R で再読み込みしてください（追っかけ再生は無効）`);
 }
 
 // ---------- console track head / seek loop region / monitor (v21) --
@@ -1484,6 +1611,9 @@ function loadMMLText(text, name, source) {
   } catch (e) {
     current = null;
     loadedText = null;
+    followIndex = null;
+    followEditorText = null;
+    setFollowRanges([], null);
     renderInfo();
     $('diag').innerHTML = `<div class="err">⚠ コンパイルエラー${e.line ? `（${e.line}行目）` : ''}: ${e.message}</div>`;
     $('status').textContent = '読み込みに失敗しました';
@@ -1501,6 +1631,18 @@ function loadMMLText(text, name, source) {
     sampleData: {}, missing: [], status: [],
   };
   loadedText = text;
+  // v27 follow index: built from this compile, mapped onto the
+  // editor's (LF-normalized) text. Preset loads never touch the
+  // editor, so they get no index — follow stays off for them.
+  followIndex = null;
+  followEditorText = null;
+  setFollowRanges([], null);
+  if (source !== 'preset' && !followStale()) {
+    try {
+      followIndex = followModule.buildFollowIndex(compiled.song, compiled.built, text, ta.value);
+      if (followIndex) followEditorText = ta.value;
+    } catch { followIndex = null; followEditorText = null; }
+  }
   refreshSamples();
   // Editor line marks reflect the editor's own text; preset loads do
   // not touch the textarea, so they clear any stale marks instead.
@@ -1714,7 +1856,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v26');
+  await ctx.audioWorklet.addModule('worklet.js?v=v27');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -1781,11 +1923,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v26')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v27')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v26')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v27')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   node.port.postMessage({
@@ -2020,7 +2162,9 @@ function visLoop() {
   for (let b = 0; b < 64; b++) if (bands[b] > level) level = bands[b];
   if (current) {
     const total = current.totalSec || tickToSec(current.song, current.built.totalTicks);
-    updateMonitor(secToTick(current.song, Math.min(visSec(), total)));
+    const tickNow = secToTick(current.song, Math.min(visSec(), total));
+    updateMonitor(tickNow);
+    updateFollow(tickNow, loopCounter);
   }
   maybeBroadcastPlayerTick();
   for (const [mod, r] of moduleRows)
@@ -2053,6 +2197,7 @@ function stopVisuals(state) {
   cancelAnimationFrame(vis.raf);
   setPlayState(state || 'STOPPED');
   updateMonitor(-1);
+  setFollowRanges([], null);
   refreshMixerStates();
   const mm = $('masterMeter');
   if (mm) mm.style.width = $('vol').value + '%';
@@ -2105,11 +2250,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v26')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v27')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v26')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v27')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }
