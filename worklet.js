@@ -9,15 +9,15 @@
 // Ops are dispatched in segments between op timestamps
 // (sample-accurate to the op, rendering in sub-blocks).
 
-import { YM2151Core, YM2608Core } from './fm-core.js?v=v32';
-import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v32';
-import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v32';
-import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v32';
-import { SPWFx } from './spw-fx.js?v=v32';
-import { SPPCMDevice, sppcmNoiseSample } from './sppcm-device.js?v=v32';
-import { OPNBCore } from './opnb-core.js?v=v32';
-import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v32';
-import { QUARTER } from './compiler.js?v=v32';
+import { YM2151Core, YM2608Core } from './fm-core.js?v=v33';
+import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v33';
+import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v33';
+import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v33';
+import { SPWFx } from './spw-fx.js?v=v33';
+import { SPPCMDevice, sppcmNoiseSample } from './sppcm-device.js?v=v33';
+import { OPNBCore } from './opnb-core.js?v=v33';
+import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v33';
+import { QUARTER } from './compiler.js?v=v33';
 
 // SPW rule-D tail fade (seconds), per sample class: after key-off the
 // voice plays out the current sample pass, but under a raised-cosine
@@ -257,6 +257,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
         this.cores.set(mod.module, { kind: 'sppcm', core: dev, devState: new Map(), sampleCache: new Map() });
       }
       else if (mod.chip === 'YM2203') { const c = mk2203(); c.sampleRate = sampleRate; if (c.ssg) c.ssg.sampleRate = sampleRate; this.cores.set(mod.module, { kind: 'fm', core: c }); }
+      else if (mod.chip === 'SSG') { const c = mk2608(); c.sampleRate = sampleRate; if (c.ssg) c.ssg.sampleRate = sampleRate; this.cores.set(mod.module, { kind: 'fm', core: c }); }
       else if (mod.chip === 'YM2610') { const fm = mk2610fm(); fm.sampleRate = sampleRate; if (fm.ssg) fm.ssg.sampleRate = sampleRate; const c = new OPNBCore(fm, sampleRate); this.cores.set(mod.module, { kind: 'opnb', core: c }); }
     }
     this.port.postMessage({ type: 'note', msg: kind === 'fmgen' ? 'FMコア: fmgen (WASM)' : kind === 'ymfm' ? 'FMコア: ymfm (WASM)' : 'FMコア: JS近似' });

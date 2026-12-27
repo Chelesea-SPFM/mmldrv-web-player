@@ -264,6 +264,11 @@ body.popupPlayer #playerPopupSection{display:block;flex:1 1 auto;margin:0;border
    sounding notes' source ranges amber, under the selection. */
 .ed-play{background:rgba(255,180,84,.38)}
 .follow-toggle{font-size:12px;color:var(--sub);display:inline-flex;align-items:center;gap:4px}
+/* Manual-scroll suspension of the follow auto-scroll (v33):
+   while suspended, the toggle label turns amber and the
+   #followSuspended note next to it explains the way back. */
+.follow-toggle.suspended{color:var(--warn);font-weight:700}
+.follow-suspended{font-size:12px;color:var(--warn)}
 #mmlText::placeholder{color:#667}
 .fsBtn.on{background:var(--accent);color:#20101a;font-weight:700}
 /* ---- find / replace panel ----
@@ -296,6 +301,33 @@ body.popupEditor #editorSection{display:flex;flex-direction:column;flex:1 1 auto
 body.popupEditor #editorDock{display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
 body.popupEditor #editor{flex:1 1 auto;height:auto;min-height:0}
 body.popupEditor #popoutEditor{display:none}
+/* ---- pop-out editor compaction (v33, user red-pen on the real
+   window): the toolbar row and the button/file row shrink so
+   the editor gets the height; the duplicate 読み込む in the
+   file row goes away (the remote bar directly under the editor
+   has its own); the long hint text and the note paragraph under
+   the file row are dropped in this mode only. The transport
+   section — the main page's round play button + MASTER slider
+   band — leaked into BOTH pop-out windows because
+   #transportSection's ID-level display:flex beat the pop-outs'
+   section-hiding rule; it is a duplicate there (each pop-out
+   has its own transport + volume) and is now hidden. */
+body.popupEditor #transportSection,body.popupPlayer #transportSection{display:none}
+body.popupEditor #editorSection{padding:10px 12px}
+body.popupEditor #editorSection h2{font-size:12.5px;margin:0 0 6px}
+body.popupEditor #editorSection .row{gap:4px 8px}
+body.popupEditor #editorSection .row button{font-size:12px;padding:3px 10px;margin:0}
+body.popupEditor #editorSection .row select{padding:2px 6px;font-size:12px}
+body.popupEditor #editorDock .row .note{display:none}
+body.popupEditor #findPanel{padding:5px 7px;margin-bottom:6px}
+body.popupEditor #findPanel button{font-size:12px;padding:3px 9px}
+body.popupEditor #findPanel input[type=text]{font-size:12.5px;padding:3px 6px}
+body.popupEditor #findPanel label{font-size:12.5px}
+body.popupEditor #loadText{display:none}
+body.popupEditor #editorSection>p.note{display:none}
+body.popupEditor #remoteBar{margin-top:6px}
+body.popupEditor #remoteBar input[type=range]{width:110px}
+body.popupEditor .follow-toggle{font-size:11.5px}
 /* ---- pop-out remote control bar (v15) ----
    Visible ONLY in the pop-out editor: 読み込む / 再生 / 停止
    there are remote commands executed by the main page (the
@@ -323,7 +355,7 @@ ul.samples li{padding:2px 0}
 <span class="cdot" style="background:#ff5f57"></span><span class="cdot" style="background:#febc2e"></span><span class="cdot" style="background:#28c840"></span>
 <span class="cbrand"><b>MMLDRV</b> PLAYER — fmgen engine</span>
 </div>
-<div class="page-head"><h1>WEB版MMLDRV</h1><span class="cver" id="appVersion">v32</span><span class="page-sub">ブラウザで鳴らすMMLプレイヤー</span></div>
+<div class="page-head"><h1>WEB版MMLDRV</h1><span class="cver" id="appVersion">v33</span><span class="page-sub">ブラウザで鳴らすMMLプレイヤー</span></div>
 <div class="deck">
 <div class="deck-main">
 
@@ -340,6 +372,7 @@ ul.samples li{padding:2px 0}
 <button id="popoutEditor">別窓で開く</button>
 <label class="follow-toggle"><input type="checkbox" id="followToggle" checked> 追っかけ再生</label>
 <label class="follow-toggle">追従先 <select id="followTarget"><option value="">自動</option></select></label>
+<span id="followSuspended" class="follow-suspended" style="display:none">自動スクロール停止中（「追っかけ再生」クリックで再開）</span>
 <span class="note">Ctrl+Enter: 読み込んで再生 ／ Tab: タブ挿入（幅4）／ F3: 次を検索・Shift+F3: 前を検索 ／ 色分け・行番号は純正mmldrv2付属エディタ準拠</span>
 </div>
 <div id="findPanel" style="display:none">
@@ -655,5 +688,5 @@ window.addEventListener('load', () => {
   }, 300);
 });
 </script>
-<script type="module" src="app.js?v=v32"></script>
+<script type="module" src="app.js?v=v33"></script>
 </body></html>

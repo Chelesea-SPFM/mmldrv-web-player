@@ -71,7 +71,7 @@ export const MODULE_TYPES = {
   OPM:     { canonical: 'YM2151',  driver: 'YM2151', genuine: 'SC2_TYPE_YM2151',  channels: 8 },
   SPW:     { canonical: 'SPW',     driver: 'SPW',    genuine: 'SC2_TYPE_SPW',     channels: 24 },
   SPPCM:   { canonical: 'SPPCM',   driver: 'SPW',    genuine: 'SC2_TYPE_SPPCM',   channels: 24 },
-  SSG:     { canonical: 'SSG',     driver: null,     genuine: 'SC2_TYPE_AY8910',  channels: 3 },
+  SSG:     { canonical: 'SSG',     driver: 'SSG',    genuine: 'SC2_TYPE_AY8910',  channels: 3 },
   SCC:     { canonical: 'SCC',     driver: null,     genuine: 'SC2_TYPE_SCC',     channels: 5 },
   YM3526:  { canonical: 'YM3526',  driver: null,     genuine: 'SC2_TYPE_YM3526',  channels: 11 },
   OPL:     { canonical: 'YM3526',  driver: null,     genuine: 'SC2_TYPE_YM3526',  channels: 11 },
@@ -644,6 +644,7 @@ export function compileMML(text) {
     // derivation in compileChannel).
     const chanType = chip === 'YM2151' ? 'FM'
       : chip === 'YM2608' ? (ch.ch <= 6 ? 'FM' : ch.ch <= 9 ? 'SSG' : 'PCM')
+      : chip === 'SSG' ? 'SSG'
       : (chip === 'SPW' || chip === 'SPPCM') ? 'PCM' : null;
     ch.maskedInit = !!((song.masks || {})[ch.module] || []).includes(ch.ch);
     let evs;

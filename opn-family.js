@@ -48,14 +48,36 @@
 // adpcm.js) and decoded by the OPNB core adapter (engine/
 // opnb-core.js); the ops below carry file references, like SPW.
 
-import { YM2608Driver } from './ym2608.js?v=v32';
-import { pitchEvents, tremoloSteps } from './ym2151.js?v=v32';
+import { YM2608Driver } from './ym2608.js?v=v33';
+import { pitchEvents, tremoloSteps } from './ym2151.js?v=v33';
 
 export class YM2203Driver extends YM2608Driver {
   constructor(moduleNo) {
     super(moduleNo, {
       clock: 7987200, fmCount: 3, ssgFirst: 4,
       monoPan: true, rhythmAddr: null, diagPrefix: 'ym2203',
+    });
+  }
+}
+
+// Standalone SSG module (AY8910, v33; user request: 「SSG指定
+// されたらYM2608のSSGを使うように」). The genuine chain maps
+// SC2_TYPE_AY8910 to MdlDrvSSG itself (MdlDrvBase::CreateInstance)
+// — the very class the OPN family delegates its SSG channels to —
+// and CreateFreqTbl's AY8910 branch builds the SSG table as
+// trunc(chipClock / 16 / freq). The SCCI2 Internal AY8910 device
+// clock is 1996800, exactly the OPNA SSG clock (7987200 / 4), so
+// the shared tables at clock 7987200 ARE the genuine AY8910
+// tables and the channels compile through the same compileSSG
+// path as a YM2608's ch 7-9, renumbered to ch 1-3. Playback uses
+// an OPNA core whose SSG section renders (worklet mk2608); the
+// FM section simply receives no ops. The S command's 0x27 write
+// is dropped (ssgOnly): MdlDrvSSG has no SE-mode register.
+export class SSGDriver extends YM2608Driver {
+  constructor(moduleNo) {
+    super(moduleNo, {
+      clock: 7987200, fmCount: 0, ssgFirst: 1,
+      rhythmAddr: null, diagPrefix: 'ssg', ssgOnly: true,
     });
   }
 }

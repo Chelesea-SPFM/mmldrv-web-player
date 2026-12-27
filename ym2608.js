@@ -24,7 +24,7 @@
 // L command (vibrato) is likewise a sidecar op ('ssgVib'), consumed by
 // SSGCore.setVib with the same LFO model as the FM channels.
 
-import { CARRIERS, scaleTL, glideSteps, glideToneAt, pitchEvents, tremoloSteps, arpOffsetAt } from './ym2151.js?v=v32';
+import { CARRIERS, scaleTL, glideSteps, glideToneAt, pitchEvents, tremoloSteps, arpOffsetAt } from './ym2151.js?v=v33';
 
 export const OPNA_CLOCK = 7987200;
 // SSG section clock on real OPNA hardware: master / 4 = 1.9968 MHz, and
@@ -127,6 +127,9 @@ export class YM2608Driver {
   //               0x101 = ADPCM-A total level on YM2610, null =
   //               no rhythm volume on YM2203)
   //   diagPrefix  diagnostics.unsupported key prefix
+  //   ssgOnly     the module IS a standalone SSG (AY8910, v33):
+  //               the S command's 0x27 write is dropped (the
+  //               genuine MdlDrvSSG has no SE-mode register)
   constructor(moduleNo, opts = {}) {
     this.module = moduleNo;
     this.chState = new Map();
@@ -136,6 +139,7 @@ export class YM2608Driver {
     this.monoPan = !!opts.monoPan;
     this.rhythmAddr = opts.rhythmAddr === undefined ? 0x11 : opts.rhythmAddr;
     this.diagPrefix = opts.diagPrefix ?? 'ym2608';
+    this.ssgOnly = !!opts.ssgOnly;
     this.freqTbl = buildFreqTbl(this.clock); // genuine CreateFreqTbl (above)
     this.ssgTbl = buildSsgFreqTbl(this.clock); // genuine SSG table (above)
   }
@@ -332,7 +336,10 @@ export class YM2608Driver {
         continue;
       }
       if (ev.type === 'seMode') {
-        ops.push({ tick: ev.tick, addr: 0x27, data: ev.params.every(v => v === 0) ? 0x00 : 0xC0 });
+        // On a standalone SSG module the genuine MdlDrvSSG has no
+        // 0x27 register to write (v33); on the OPN family the write
+        // targets the host chip's ch3-mode register as before.
+        if (!this.ssgOnly) ops.push({ tick: ev.tick, addr: 0x27, data: ev.params.every(v => v === 0) ? 0x00 : 0xC0 });
         continue;
       }
       if (ev.type === 'rhythmVol') {

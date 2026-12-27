@@ -14,23 +14,23 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v32';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v32';
-import { highlightText, markSelection } from './editor-highlight.js?v=v32';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v32';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v32';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v32';
-import * as playerRemoteModule from './player-remote.js?v=v32';
-import { APP_VERSION } from './version.js?v=v32';
-import { mixGainsFor } from './mix-gains.js?v=v32';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v32';
-import { encodeSjis } from './sjis-encode.js?v=v32';
-import { createStoreZip } from './zip-store.js?v=v32';
-import { loadSongGains, saveSongGains, parseSavedGains } from './gain-store.js?v=v32';
-import * as wavExportModule from './wav-export.js?v=v32';
-import * as videoExportModule from './video-export.js?v=v32';
-import * as followModule from './follow.js?v=v32';
-import * as editorHighlightModule from './editor-highlight.js?v=v32';
+import { tickToSec } from './compiler.js?v=v33';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v33';
+import { highlightText, markSelection } from './editor-highlight.js?v=v33';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v33';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v33';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v33';
+import * as playerRemoteModule from './player-remote.js?v=v33';
+import { APP_VERSION } from './version.js?v=v33';
+import { mixGainsFor } from './mix-gains.js?v=v33';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v33';
+import { encodeSjis } from './sjis-encode.js?v=v33';
+import { createStoreZip } from './zip-store.js?v=v33';
+import { loadSongGains, saveSongGains, parseSavedGains } from './gain-store.js?v=v33';
+import * as wavExportModule from './wav-export.js?v=v33';
+import * as videoExportModule from './video-export.js?v=v33';
+import * as followModule from './follow.js?v=v33';
+import * as editorHighlightModule from './editor-highlight.js?v=v33';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -492,6 +492,56 @@ let followTracker = null;   // follow.js anchor tracker (v29)
 let followEditorText = null; // ta.value snapshot the index was built against
 let followRanges = [];      // currently painted [start, end) ranges
 let followKey = '';         // signature of followRanges (change detection)
+// Manual-scroll suspension of the follow auto-scroll (v33, user
+// request: 「追いかけ中にMMLスクロールさせると強制的に追いかけ
+// 範囲にもどされるのがウザイ」). While playing, a MANUAL scroll
+// of the editor (wheel / touch / scrollbar / scroll keys) turns
+// the AUTO-SCROLL off — the note highlights keep painting — until
+// the user clicks the 「追っかけ再生」 toggle, which resumes from
+// the current playback position. Programmatic scrolls (the
+// follow's own, error-line goto) are told apart from the user's
+// by the value+time marker recorded in noteProgrammaticScroll():
+// a 'scroll' event whose scrollTop matches the last programmatic
+// set (read back after clamping) is ours; anything else is the
+// user's. The wheel/touch listeners catch the gesture itself, so
+// suspension lands before the next follow tick can scroll back.
+let followScrollSuspended = false;
+let progScrollTop = null;
+let progScrollAt = 0;
+function noteProgrammaticScroll() {
+  progScrollTop = ta.scrollTop; // read back: the browser clamps
+  progScrollAt = performance.now();
+}
+function renderFollowScrollState() {
+  const ind = $('followSuspended');
+  if (ind) ind.style.display = followScrollSuspended ? '' : 'none';
+  const tgl = $('followToggle');
+  const lab = tgl && tgl.closest ? tgl.closest('label') : null;
+  if (lab) lab.classList.toggle('suspended', followScrollSuspended);
+}
+function suspendFollowScroll() {
+  if (followScrollSuspended || !followWanted()) return;
+  // Only a live follow session can be suspended: the main page
+  // needs its index and a running visual loop, the pop-out a
+  // playing hub state.
+  if (IS_POPUP) { if (!popupFollowState || !popupFollowState.playing) return; }
+  else if (!followIndex || !vis.playing) return;
+  followScrollSuspended = true;
+  renderFollowScrollState();
+}
+function resumeFollowScroll() {
+  if (!followScrollSuspended) return;
+  followScrollSuspended = false;
+  renderFollowScrollState();
+  // Force the next follow update to repaint and scroll to the
+  // anchor at the CURRENT playback position.
+  followKey = '';
+}
+function clearFollowScrollSuspension() {
+  if (!followScrollSuspended) return;
+  followScrollSuspended = false;
+  renderFollowScrollState();
+}
 function followWanted() {
   if (followStale()) return false;
   const tgl = $('followToggle');
@@ -534,7 +584,9 @@ function setFollowRanges(ranges, anchorLine) {
   followKey = key;
   followRanges = ranges;
   queueRenderEditor();
-  if (ranges.length && anchorLine) scrollEditorToLine(anchorLine);
+  // v33: while the user has suspended the auto-scroll with a
+  // manual scroll, the ranges still paint but the view stays put.
+  if (ranges.length && anchorLine && !followScrollSuspended) scrollEditorToLine(anchorLine);
 }
 // Keep a 1-based line visible: no scroll while it is on screen;
 // when it leaves the view, bring it to about a third from the
@@ -545,6 +597,7 @@ function scrollEditorToLine(line1) {
   const viewTop = ta.scrollTop, viewBottom = viewTop + ta.clientHeight;
   if (top >= viewTop && top + lh <= viewBottom) return;
   ta.scrollTop = Math.max(0, top - ta.clientHeight / 3);
+  noteProgrammaticScroll(); // v33: this scroll is ours, not the user's
   syncEditorScroll();
 }
 // Main page driver: called from the rAF visual loop with the
@@ -602,6 +655,7 @@ function onPopupFollowState(state) {
   if (state && typeof state.masterVol === 'number') applyMasterVolume(state.masterVol);
   if (!state || !state.playing) {
     setFollowRanges([], null);
+    clearFollowScrollSuspension(); // v33: a fresh play follows again
     if (popupFollowTracker) popupFollowTracker.reset();
   }
 }
@@ -641,11 +695,26 @@ function gotoEditorLine(line) {
   ta.focus();
   ta.setSelectionRange(start, start + lines[target - 1].length);
   ta.scrollTop = Math.max(0, (target - 1) * lh - lh * 2);
+  noteProgrammaticScroll(); // v33: error-line goto is not a manual scroll
   edCaretLine = target;
   applyEditorMarks();
   syncEditorScroll();
 }
 ta.addEventListener('scroll', syncEditorScroll);
+// Manual-scroll detection for the follow auto-scroll (v33): a
+// 'scroll' event that does not match the last programmatic set
+// (value + recency) is the user taking the view over — wheel,
+// touch drag, scrollbar drag and scroll keys all land here, and
+// the wheel/touch listeners below suspend at gesture time so the
+// follow cannot yank the view back before the event arrives.
+ta.addEventListener('scroll', () => {
+  if (followScrollSuspended) return;
+  if (progScrollTop !== null && performance.now() - progScrollAt < 250
+    && Math.abs(ta.scrollTop - progScrollTop) <= 2) return; // our own scroll
+  suspendFollowScroll();
+});
+ta.addEventListener('wheel', suspendFollowScroll, { passive: true });
+ta.addEventListener('touchmove', suspendFollowScroll, { passive: true });
 ta.addEventListener('input', () => {
   popupFollowEditAt = performance.now(); // v27: pop-out follow recompiles only after edits settle
   // Editing invalidates compile-time marks (positions may shift).
@@ -944,10 +1013,17 @@ try {
   editorSync = null;
   log('⚠ 別窓との同期を開始できませんでした: ' + e.message);
 }
+wire('followToggle', 'click', (e) => {
+  // v33: while the auto-scroll is suspended by a manual scroll,
+  // clicking the toggle RESUMES following at the current playback
+  // position instead of switching follow off — the checkbox
+  // stays checked (preventDefault cancels the toggle).
+  if (followScrollSuspended) { e.preventDefault(); resumeFollowScroll(); }
+});
 wire('followToggle', 'change', () => {
   // v27: turning follow off clears the painted ranges at once;
   // turning it back on resumes from the next visual-loop tick.
-  if (!followWanted()) setFollowRanges([], null);
+  if (!followWanted()) { clearFollowScrollSuspension(); setFollowRanges([], null); }
 });
 wire('followTarget', 'change', () => {
   // v29: switching the follow target re-picks the trackers'
@@ -1789,6 +1865,7 @@ function loadMMLText(text, name, source) {
     renderFollowTargetOptions(null);
     followEditorText = null;
     setFollowRanges([], null);
+    clearFollowScrollSuspension(); // v33
     renderInfo();
     $('diag').innerHTML = `<div class="err">⚠ コンパイルエラー${e.line ? `（${e.line}行目）` : ''}: ${e.message}</div>`;
     $('status').textContent = '読み込みに失敗しました';
@@ -1820,6 +1897,7 @@ function loadMMLText(text, name, source) {
   followTracker = null;
   followEditorText = null;
   setFollowRanges([], null);
+  clearFollowScrollSuspension(); // v33: a new song starts un-suspended
   if (source !== 'preset' && !followStale()) {
     try {
       followIndex = followModule.buildFollowIndex(compiled.song, compiled.built, text, ta.value);
@@ -2044,7 +2122,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v32');
+  await ctx.audioWorklet.addModule('worklet.js?v=v33');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -2127,11 +2205,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v32')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v33')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v32')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v33')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   const readyP = new Promise(res => { readyWaiter = res; });
@@ -2459,6 +2537,7 @@ function stopVisuals(state) {
   setPlayState(state || 'STOPPED');
   updateMonitor(-1);
   setFollowRanges([], null);
+  clearFollowScrollSuspension(); // v33: a fresh play follows again
   if (followTracker) followTracker.reset(); // v29: next play re-picks the anchor primary
   refreshMixerStates();
   const mm = $('masterMeter');
@@ -2512,11 +2591,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v32')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v33')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v32')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v33')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }

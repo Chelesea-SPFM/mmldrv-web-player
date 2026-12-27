@@ -5,10 +5,10 @@
 // ops such as the YM2608 0x29 mode write). built.ops remains the
 // tick-sorted merge of everything, kept for the compile fingerprint
 // and offline tools.
-import { YM2151Driver, OPM_CLOCK } from './ym2151.js?v=v32';
-import { YM2608Driver } from './ym2608.js?v=v32';
-import { YM2203Driver, YM2610Driver } from './opn-family.js?v=v32';
-import { SPWDriver } from './spw.js?v=v32';
+import { YM2151Driver, OPM_CLOCK } from './ym2151.js?v=v33';
+import { YM2608Driver } from './ym2608.js?v=v33';
+import { YM2203Driver, YM2610Driver, SSGDriver } from './opn-family.js?v=v33';
+import { SPWDriver } from './spw.js?v=v33';
 
 export function buildSongOps(song) {
   const modules = [];
@@ -40,6 +40,7 @@ export function buildSongOps(song) {
     else if (chip === 'YM2608') driver = new YM2608Driver(ch.module);
     else if (chip === 'YM2203') driver = new YM2203Driver(ch.module);
     else if (chip === 'YM2610') driver = new YM2610Driver(ch.module);
+    else if (chip === 'SSG') driver = new SSGDriver(ch.module);
     else if (chip === 'SPW' || chip === 'SPPCM') driver = new SPWDriver(ch.module);
     else {
       (song.diagnostics.unsupported['module:' + chip] ||= 0);
