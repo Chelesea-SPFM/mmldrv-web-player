@@ -9,15 +9,15 @@
 // Ops are dispatched in segments between op timestamps
 // (sample-accurate to the op, rendering in sub-blocks).
 
-import { YM2151Core, YM2608Core } from './fm-core.js?v=v33';
-import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v33';
-import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v33';
-import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v33';
-import { SPWFx } from './spw-fx.js?v=v33';
-import { SPPCMDevice, sppcmNoiseSample } from './sppcm-device.js?v=v33';
-import { OPNBCore } from './opnb-core.js?v=v33';
-import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v33';
-import { QUARTER } from './compiler.js?v=v33';
+import { YM2151Core, YM2608Core } from './fm-core.js?v=v34';
+import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v34';
+import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v34';
+import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v34';
+import { SPWFx } from './spw-fx.js?v=v34';
+import { SPPCMDevice, sppcmNoiseSample } from './sppcm-device.js?v=v34';
+import { OPNBCore } from './opnb-core.js?v=v34';
+import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v34';
+import { QUARTER } from './compiler.js?v=v34';
 
 // SPW rule-D tail fade (seconds), per sample class: after key-off the
 // voice plays out the current sample pass, but under a raised-cosine
@@ -172,7 +172,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     }
     if (d.type === 'play') {
       if (!this.ready) { this.pendingPlay = true; return; }
-      for (const st of this.channels) { st.idx = 0; st.offset = 0; st.done = false; }
+      for (const st of this.channels) { st.idx = st.initIdx || 0; st.offset = st.initOffset || 0; st.done = !!st.initDone; }
       this.frame = 0; this.voices = [];
       this.sppcmRingUntil = 0;
       for (const fx of this.spwFx.values()) fx.reset();
@@ -304,7 +304,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
       // module-level one-shot ops (buildSongOps setupOps, e.g. the
       // YM2608 0x29 mode writes): they ride along as one extra
       // stream with no loop point and end at their last op.
-      const mkState = (ops, loopStartTick, endTick) => {
+      const mkState = (ops, loopStartTick, endTick, jump) => {
         const st = {
           ops, idx: 0, offset: 0, done: false,
           endFrame: this.ticksToFrames(endTick || 0),
@@ -323,11 +323,29 @@ class MMLDrvEngine extends AudioWorkletProcessor {
             st.loopIdx = li < 0 ? ops.length : li;
           }
         }
+        // v34 R01: J fast-forward start (prepare.js computed it
+        // from the compiler's simulation). The channel's local
+        // position at global frame 0 is the jump landing tick L:
+        // a negative offset shifts the whole stream so the op
+        // at L fires immediately, and advance()'s position math
+        // (upto - offset) still measures local ticks correctly
+        // across wraps. A channel that had already ENDED during
+        // the fast-forward starts done. The play/stop resets
+        // restore these init values, not zero.
+        if (jump && jump.done) { st.done = true; st.idx = ops.length; }
+        else if (jump && jump.startTick > 0) {
+          st.offset = -this.ticksToFrames(jump.startTick);
+          const li = ops.findIndex(o => o.tick >= jump.startTick);
+          st.idx = li < 0 ? ops.length : li;
+        }
+        st.initIdx = st.idx; st.initOffset = st.offset; st.initDone = st.done;
         return st;
       };
       this.channels = [];
       for (const c of d.channels || [])
-        this.channels.push(mkState(convert(c.ops || []), c.loopStartTick, c.endTick));
+        this.channels.push(mkState(convert(c.ops || []), c.loopStartTick, c.endTick,
+          (c.jumpStartTick !== undefined && c.jumpStartTick !== null) || c.jumpDone
+            ? { startTick: c.jumpStartTick || 0, done: !!c.jumpDone } : null));
       if (Array.isArray(d.setupOps) && d.setupOps.length) {
         const sops = convert(d.setupOps);
         this.channels.push(mkState(sops, null, sops.length ? sops[sops.length - 1].tick : 0));
@@ -346,7 +364,7 @@ class MMLDrvEngine extends AudioWorkletProcessor {
     }
     if (this.pendingPlay) {
       this.pendingPlay = false;
-      for (const st of this.channels) { st.idx = 0; st.offset = 0; st.done = false; }
+      for (const st of this.channels) { st.idx = st.initIdx || 0; st.offset = st.initOffset || 0; st.done = !!st.initDone; }
       this.frame = 0; this.voices = []; this.playing = true;
     }
   }

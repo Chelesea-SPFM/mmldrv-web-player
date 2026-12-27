@@ -159,15 +159,33 @@ export function glideToneAt(ev, t) {
   return start64 + Math.trunc(diff64 * e / (hasTieOut ? L : G));
 }
 
+// Music ticks per millisecond at a given tick of the song, from
+// the static tempo map (tempo t: a quarter note = 192 ticks
+// lasts 60000/t ms). v34 R10: the genuine sequencer's periodic
+// processes (arpeggio stepping, tremolo stepping) run on the
+// 1 ms timer() axis, NOT the music-tick axis, so their step
+// parameters are milliseconds; the drivers convert through
+// this factor (constant across a note unless a tempo command
+// lands inside it -- the genuine rate follows the wall clock
+// exactly, ours follows the tempo at the note's start tick).
+export function ticksPerMsAt(song, tick) {
+  const map = (song && song.tempoMap) || [[0, 120]];
+  let tempo = map[0][1];
+  for (const [t, tp] of map) { if (t <= tick) tempo = tp; else break; }
+  return tempo * 192 / 60000;
+}
+
 // --- Genuine per-tick pitch processes (v26, docs/COMMAND_AUDIT.md) ---
-// Arpeggio offset (1/64 semitones) in effect t ticks after a note
-// starts: the sequencer resets iState to 0 at every key-on and
-// advances it every arp.step ticks; with a finite AC count the
-// state freezes on the LAST offset once that many full cycles have
-// completed (mmldrv.cpp tick()).
-export function arpOffsetAt(arp, t) {
+// Arpeggio offset (1/64 semitones) in effect t MUSIC ticks after
+// a note starts: the sequencer resets iState to 0 at every
+// key-on and advances it every arp.step MILLISECONDS (the
+// arpeggio machine lives in the 1 ms tick(), v34 R10 -- the
+// step parameter was read as music ticks before v34); with a
+// finite AC count the state freezes on the LAST offset once
+// that many full cycles have completed (mmldrv.cpp tick()).
+export function arpOffsetAt(arp, t, ticksPerMs = 1) {
   if (!arp || !arp.step || !arp.offsets || !arp.offsets.length) return 0;
-  const pos = Math.floor(t / arp.step);
+  const pos = Math.floor(t / ticksPerMs / arp.step);
   const n = arp.offsets.length;
   const idx = (arp.count > 0 && pos >= arp.count * n) ? n - 1 : pos % n;
   return arp.offsets[idx];
@@ -186,7 +204,7 @@ export function arpOffsetAt(arp, t) {
 // the first apl.tick ticks, mode 2 over (len - apl.tick) ticks;
 // while APL runs the move is suppressed, then resumes from the
 // target pitch -- the sequencer's either/or tick block.
-export function pitchEvents(ev, len) {
+export function pitchEvents(ev, len, ticksPerMs = 1) {
   const hasArp = !!ev.arp, hasMove = !!ev.move, hasApl = !!ev.apl;
   if (!hasArp && !hasMove && !hasApl) return null;
   const base64 = Math.round(ev.midi * 64);
@@ -199,14 +217,14 @@ export function pitchEvents(ev, len) {
     if (aplAction > 0 && aplDiff !== 0) start64 = aplFrom64;
     else aplAction = 0;
   }
-  start64 += arpOffsetAt(ev.arp, 0);
+  start64 += arpOffsetAt(ev.arp, 0, ticksPerMs);
   const steps = [];
   let last = start64;
   for (let t = 1; t < len; t++) {
     let v;
     if (aplAction > 0 && t <= aplAction) v = aplFrom64 + Math.trunc(aplDiff * t / aplAction);
     else v = clampTone(base64 + (hasMove ? ev.move * (aplAction > 0 ? t - aplAction : t) : 0));
-    v += arpOffsetAt(ev.arp, t);
+    v += arpOffsetAt(ev.arp, t, ticksPerMs);
     if (v !== last) { steps.push({ dt: t, tone64: v }); last = v; }
   }
   return { start64, steps };
@@ -220,21 +238,23 @@ const LFO_SIN = Array.from({ length: 32 }, (_, i) => Math.trunc(Math.sin(2 * Mat
 // note, as [{dt, offset}] with offset in 0..127 volume units to
 // ADD to the note's iVolume (clamp at the call site). Genuine
 // model (mmldrv.cpp tick()): retriggered at every key-on; the
-// delay counts down first, then one sine step every `cycle` ticks,
+// delay counts down in MUSIC ticks (dDrive), then one sine step
+// every `cycle` MILLISECONDS (the machine runs in the 1 ms
+// tick(); v34 R10 -- cycle was read as music ticks before v34),
 // offset = sinTbl[step % 32] * factor / 32768 with the factor
 // ramped linearly over the first `rising` steps; `count` whole
 // cycles (0 = run until the note ends). Returns null when the
 // note carries no volume LFO.
-export function tremoloSteps(ev, len) {
+export function tremoloSteps(ev, len, ticksPerMs = 1) {
   if (!ev.lfo || !ev.lfo.type || ev.lfo.type === 1) return null;
   const [delay = 0, factor = 0, cycle = 0, count = 0, rising = 0] = ev.lfo.params || [];
   if (!factor) return null;
-  const stepEvery = Math.max(1, cycle || 0);
+  const stepMs = Math.max(1, cycle || 0); // cycle 0 = step every 1 ms call
   const maxSteps = count > 0 ? count * 32 : Infinity;
   const steps = [];
   let lastOff = null;
   for (let j = 0; j < maxSteps; j++) {
-    const dt = (delay || 0) + j * stepEvery;
+    const dt = (delay || 0) + Math.ceil(j * stepMs * ticksPerMs);
     if (dt >= len) break;
     let f = factor;
     if (rising > 0 && j < rising) f = Math.trunc(factor * j / rising);
@@ -373,9 +393,9 @@ export class YM2151Driver {
         // the arp offset to whatever the portamento block computed,
         // so overlay a write at each arp step boundary.
         if (ev.arp) {
-          let lastOff = arpOffsetAt(ev.arp, 0);
+          let lastOff = arpOffsetAt(ev.arp, 0, ticksPerMsAt(song, ev.tick));
           for (let t = 1; t < noteLen; t++) {
-            const off = arpOffsetAt(ev.arp, t);
+            const off = arpOffsetAt(ev.arp, t, ticksPerMsAt(song, ev.tick));
             if (off === lastOff) continue;
             lastOff = off;
             const gt = t - gs.delay;
@@ -395,7 +415,7 @@ export class YM2151Driver {
       if (ev.glideFrom === null || ev.glideFrom === undefined) {
         // Tone move / arpeggio / auto-portamento (v26): expanded
         // per-tick pitch writes; otherwise the plain note pitch.
-        const pe = pitchEvents(ev, noteLen);
+        const pe = pitchEvents(ev, noteLen, ticksPerMsAt(song, ev.tick));
         const writeMidi = (mf, atTick) => {
           const { kc, kf } = genuineKCKF(mf, ev.detune, this.toneOffset);
           ops.push({ tick: atTick, addr: 0x28 + (ch - 1), data: kc });
@@ -412,7 +432,7 @@ export class YM2151Driver {
       // st.trem forces a full tone re-emit at the next note so the
       // base TLs are restored (the genuine onKey does the same via
       // setVolume).
-      const trem = tremoloSteps(ev, noteLen);
+      const trem = tremoloSteps(ev, noteLen, ticksPerMsAt(song, ev.tick));
       const tremTone = toneObj || st.toneObj;
       if (trem && tremTone) {
         const opOff = [0x00, 0x10, 0x08, 0x18];

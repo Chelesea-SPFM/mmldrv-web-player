@@ -5,10 +5,10 @@
 // ops such as the YM2608 0x29 mode write). built.ops remains the
 // tick-sorted merge of everything, kept for the compile fingerprint
 // and offline tools.
-import { YM2151Driver, OPM_CLOCK } from './ym2151.js?v=v33';
-import { YM2608Driver } from './ym2608.js?v=v33';
-import { YM2203Driver, YM2610Driver, SSGDriver } from './opn-family.js?v=v33';
-import { SPWDriver } from './spw.js?v=v33';
+import { YM2151Driver, OPM_CLOCK } from './ym2151.js?v=v34';
+import { YM2608Driver } from './ym2608.js?v=v34';
+import { YM2203Driver, YM2610Driver, SSGDriver } from './opn-family.js?v=v34';
+import { SPWDriver } from './spw.js?v=v34';
 
 export function buildSongOps(song) {
   const modules = [];

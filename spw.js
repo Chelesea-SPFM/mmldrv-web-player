@@ -7,7 +7,7 @@
 // Samples whose data could not be decoded (.mpd, pending research) are
 // flagged at build time by the app, not here.
 
-import { glideSteps, pitchEvents, tremoloSteps } from './ym2151.js?v=v33';
+import { glideSteps, pitchEvents, tremoloSteps, ticksPerMsAt } from './ym2151.js?v=v34';
 
 export class SPWDriver {
   constructor(moduleNo) { this.module = moduleNo; }
@@ -22,6 +22,12 @@ export class SPWDriver {
     const ops = [];
     const pcmTable = song.pcm[this.module] || {};
     let masked = !!chan.maskedInit;
+    let curMode = 0; // M command state (v34 R14)
+    let curHz = null; // H command state (v34 R02): tracked on the
+    // voice path -- the genuine H affects only the SPPCM DEVICE's
+    // resampling granularity (setPcmRate / setSynthesizeBit write
+    // +0x09/+0x06 and setToneNo never reads them), and the voice
+    // model has no counterpart; the device path applies it fully.
     const ends = new Map();
     {
       const notes = chan.events.filter(e => e.type === 'note');
@@ -29,6 +35,8 @@ export class SPWDriver {
     }
     for (const ev of chan.events) {
       if (ev.type === 'mask') { masked = !!ev.value; continue; }
+      if (ev.type === 'pcmHz') { curHz = ev; continue; }
+      if (ev.type === 'mode') { curMode = ev.value; continue; }
       if (ev.type === 'ef') { // EF state change: forwarded as an op; the renderer keeps per-channel FX state
         ops.push({
           tick: ev.tick, type: 'ef', ch: chan.ch,
@@ -43,10 +51,16 @@ export class SPWDriver {
       if (num === null || num === undefined) continue;
       // Genuine changeTone order: a P sample wins; otherwise an
       // @w wavetable definition under the same number sounds
-      // (v32). The wavetable is a synthetic looping sample whose
-      // declared rate makes ratio playback equal the genuine
-      // absolute rate trunc(32 * hz) — see prepare.js.
-      const pcm = pcmTable[num] || ((song.waves || {})[num] ? { file: '@w' + num, baseMidi: 60 } : null);
+      // (v32); otherwise (v34 R14/R28) the tone's own first 32
+      // parameter bytes become the waveform (prepare.js '@t').
+      // In noise modes M3-5 the generated noise table stays
+      // loaded whatever the tone number names (v34 R14) and the
+      // note plays it at the wavetable rate trunc(32 * hz).
+      // (M1's device quantization, +0x0B=1, has no voice-model
+      // counterpart and is not reproduced here.)
+      const pcm = (curMode >= 3 && curMode <= 5) ? { file: '@noise' + curMode, baseMidi: 60 }
+        : pcmTable[num] || ((song.waves || {})[num] ? { file: '@w' + num, baseMidi: 60 } : null)
+        || ((song.tones || {})[num] ? { file: '@t' + num, baseMidi: 60 } : null);
       if (!pcm) { ops.push({ tick: ev.tick, type: 'missingSample', ch: chan.ch, num }); continue; }
       // SPPCM volume per the original driver (mdldrvSPPCM.cpp):
       // reg = panVol * iVolume * MasterVolume / (127*127), iVolume
@@ -74,7 +88,7 @@ export class SPWDriver {
       // Tone move / arpeggio / auto-portamento (v26): the rate
       // follows the per-tick pitch path; the sample op starts at
       // the path's start pitch (the previous note's pitch for APL).
-      const pe = gliding ? null : pitchEvents(ev, noteLen);
+      const pe = gliding ? null : pitchEvents(ev, noteLen, ticksPerMsAt(song, ev.tick));
       const sampleOp = {
         tick: ev.tick, type: 'sample', ch: chan.ch, num,
         file: pcm.file,
@@ -94,7 +108,7 @@ export class SPWDriver {
         ops.push({ tick: ev.tick + s.dt, type: 'spwRate', ch: chan.ch, rate: rateFor(s.tone64 / 64) });
       // Volume LFO (L type != 1): setVolume calls become voice
       // gain updates on the gain path.
-      const trem = tremoloSteps(ev, noteLen);
+      const trem = tremoloSteps(ev, noteLen, ticksPerMsAt(song, ev.tick));
       if (trem) for (const s of trem) {
         const [gL, gR] = gainsFor(Math.max(0, Math.min(127, v127 + s.offset)));
         ops.push({ tick: ev.tick + s.dt, type: 'spwGain', ch: chan.ch, gainL: gL, gainR: gR });
@@ -183,7 +197,11 @@ export class SPWDriver {
       if (num === null || num === undefined) continue;
       const pcm = pcmTable[num];
       const wave = !pcm && !!(song.waves || {})[num];
-      if (!pcm && !wave) { ops.push({ tick: ev.tick, type: 'missingSample', ch: chan.ch, num }); continue; }
+      // v34 R14/R28: no P sample and no @w -- the tone's first 32
+      // parameter bytes are the waveform (prepare.js '@t'),
+      // uploaded exactly like an @w table.
+      const toneWave = !pcm && !wave && !!(song.tones || {})[num];
+      if (!pcm && !wave && !toneWave) { ops.push({ tick: ev.tick, type: 'missingSample', ch: chan.ch, num }); continue; }
       const v127 = ev.vStep !== null && ev.vStep !== undefined ? Math.trunc(ev.vStep * 127 / 15) : (ev.vol127 ?? 127);
       const detuneFactor = Math.pow(2, ev.detune / 64 / 12);
       const rateFor = (midiFloat) => Math.pow(2, (midiFloat - (pcm ? pcm.baseMidi : 60)) / 12) * detuneFactor;
@@ -196,7 +214,7 @@ export class SPWDriver {
         ? { tick, type: 'sppcmRate', ch: chan.ch, abs: Math.trunc(32 * hzFor(midiFloat)) }
         : { tick, type: 'sppcmRate', ch: chan.ch, ratio: rateFor(midiFloat) };
       const gliding = ev.glideFrom !== null && ev.glideFrom !== undefined;
-      const pe = gliding ? null : pitchEvents(ev, noteLen);
+      const pe = gliding ? null : pitchEvents(ev, noteLen, ticksPerMsAt(song, ev.tick));
       // E envelope state change (setEnvelope): emitted on change,
       // before the note's key-on, like the genuine command stream.
       const envNow = ev.env && ev.env.some(v => v !== 0) ? ev.env : null;
@@ -218,7 +236,7 @@ export class SPWDriver {
           curWave = false;
         } else {
           curWave = true;
-          ops.push({ tick: ev.tick, type: 'sppcmTone', ch: chan.ch, num, file: '@w' + num });
+          ops.push({ tick: ev.tick, type: 'sppcmTone', ch: chan.ch, num, file: wave ? '@w' + num : '@t' + num });
         }
       }
       ops.push(rateOp(ev.tick, gliding ? ev.glideFrom : (pe ? pe.start64 / 64 : ev.midi)));
@@ -231,7 +249,7 @@ export class SPWDriver {
       }
       if (pe) for (const s of pe.steps)
         ops.push(rateOp(ev.tick + s.dt, s.tone64 / 64));
-      const trem = tremoloSteps(ev, noteLen);
+      const trem = tremoloSteps(ev, noteLen, ticksPerMsAt(song, ev.tick));
       if (trem) for (const s of trem)
         volOp(ev.tick + s.dt, ev, Math.max(0, Math.min(127, v127 + s.offset)));
       ops.push({ tick: ev.tick + Math.round(ev.gate), type: 'sppcmKey', ch: chan.ch, on: false });

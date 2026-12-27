@@ -24,7 +24,7 @@
 // L command (vibrato) is likewise a sidecar op ('ssgVib'), consumed by
 // SSGCore.setVib with the same LFO model as the FM channels.
 
-import { CARRIERS, scaleTL, glideSteps, glideToneAt, pitchEvents, tremoloSteps, arpOffsetAt } from './ym2151.js?v=v33';
+import { CARRIERS, scaleTL, glideSteps, glideToneAt, pitchEvents, tremoloSteps, arpOffsetAt, ticksPerMsAt } from './ym2151.js?v=v34';
 
 export const OPNA_CLOCK = 7987200;
 // SSG section clock on real OPNA hardware: master / 4 = 1.9968 MHz, and
@@ -261,9 +261,9 @@ export class YM2608Driver {
         writePitch(gs.start64 / 64, tick + gs.delay);
         for (const s of gs.steps) writePitch(s.tone64 / 64, tick + gs.delay + s.dt);
         if (ev.arp) { // arpeggio over the glide (see ym2151.js)
-          let lastOff = arpOffsetAt(ev.arp, 0);
+          let lastOff = arpOffsetAt(ev.arp, 0, ticksPerMsAt(song, ev.tick));
           for (let t = 1; t < noteLen; t++) {
-            const off = arpOffsetAt(ev.arp, t);
+            const off = arpOffsetAt(ev.arp, t, ticksPerMsAt(song, ev.tick));
             if (off === lastOff) continue;
             lastOff = off;
             const gt = t - gs.delay;
@@ -280,7 +280,7 @@ export class YM2608Driver {
       }
       st.vol = vol127; st.pan = ev.pan;
       if (ev.glideFrom === null || ev.glideFrom === undefined) {
-        const pe = pitchEvents(ev, noteLen);
+        const pe = pitchEvents(ev, noteLen, ticksPerMsAt(song, ev.tick));
         if (pe) {
           writePitch(pe.start64 / 64, tick);
           for (const s of pe.steps) writePitch(s.tone64 / 64, tick + s.dt);
@@ -288,7 +288,7 @@ export class YM2608Driver {
       }
       // Volume LFO (L type != 1): carrier TL rewrites, as on the
       // YM2151 (see ym2151.js).
-      const trem = tremoloSteps(ev, noteLen);
+      const trem = tremoloSteps(ev, noteLen, ticksPerMsAt(song, ev.tick));
       const tremTone = toneObj || st.toneObj;
       if (trem && tremTone) {
         for (const s of trem) {
@@ -327,8 +327,9 @@ export class YM2608Driver {
         // ES mode 1 (hardware envelope): setSpEnv writes the
         // envelope period registers immediately (0x0B = p1 & 0xFF,
         // 0x0C = p1 >> 8); the shape/volume writes happen at the
-        // next key-on (see the note branch). Mode 2 (drum synth)
-        // is not implemented -- see docs/COMMAND_AUDIT.md.
+        // next key-on (see the note branch). Mode 2 stores a
+        // fixed software envelope and writes NO registers here
+        // (v34 R19); mode 3 likewise takes effect at key-on.
         if (ev.mode === 1) {
           ops.push({ tick: ev.tick, addr: 0x0B, data: ev.p1 & 0xFF });
           ops.push({ tick: ev.tick, addr: 0x0C, data: (ev.p1 >> 8) & 0xFF });
@@ -383,7 +384,7 @@ export class YM2608Driver {
         ops.push({ tick, addr: periodAddrF, data: tp & 0xFF });
         ops.push({ tick, addr: periodAddrC, data: (tp >> 8) & 0x0F });
       } else {
-        const pe = pitchEvents(ev, noteLen);
+        const pe = pitchEvents(ev, noteLen, ticksPerMsAt(song, ev.tick));
         if (pe) {
           writeTP(pe.start64 / 64, tick);
           for (const s of pe.steps) writeTP(s.tone64 / 64, tick + s.dt);
@@ -411,6 +412,42 @@ export class YM2608Driver {
         ops.push({ tick, type: 'ssgEnv', ch: ssgCh, env: null });
         ops.push({ tick, addr: 0x0D, data: ((sp.typ % 8) + 8) & 0xFF });
         ops.push({ tick, addr: volAddr, data: sp.mode === 1 ? (0x10 | vol4) : 0x1F });
+      } else if (sp && sp.mode === 2) {
+        // ES mode 2 (v34 R19, MdlDrvSSG::setSpEnvelope/ssgEnv):
+        // a FIXED software envelope (AR31 DR64 SL=p2 SR127 RR15)
+        // runs on the same soft-envelope machine as mode 0, so
+        // the note takes the ssgEnv path with those parameters.
+        // onKey then adds the drum-synth writes (after setToneNo,
+        // so type 0's TP = 0 overrides the note's period):
+        //   type 0 (bass-drum-like): mixer tone-only, TP = 0,
+        //     shape 0x0D = 0x08, volume register 0x1F (the env
+        //     machine takes the register over from the next step);
+        //   type 1 (snare-like): mixer tone-only, noise period
+        //     0x06 = p3; the sp sub-machine (1 ms axis) switches
+        //     the mixer to noise-only ~p1 ms later and sweeps
+        //     0x06 from p3-1 down to 0 at 1/ms starting
+        //     ~p1+p4 ms -- precomputed here as timed ops at the
+        //     note's tempo (a sweep overrunning the gate or the
+        //     next note is an approximation; the genuine machine
+        //     would be retriggered by the next key-on anyway);
+        //   type >= 2: the fixed envelope only.
+        // offKey writes volume 0 -- the shared gate op below.
+        ops.push({ tick, type: 'ssgEnv', ch: ssgCh, env: [31, 64, sp.p2, 127, 15], vol127: ssgVol127, gateTicks: Math.round(ev.gate) });
+        if (sp.typ === 0) {
+          ops.push({ tick, type: 'ssgMixerCh', ch: ssgCh, mode: 1 });
+          ops.push({ tick, addr: periodAddrF, data: 0 });
+          ops.push({ tick, addr: periodAddrC, data: 0 });
+          ops.push({ tick, addr: 0x0D, data: 0x08 });
+          ops.push({ tick, addr: volAddr, data: 0x1F });
+        } else if (sp.typ === 1) {
+          ops.push({ tick, type: 'ssgMixerCh', ch: ssgCh, mode: 1 });
+          ops.push({ tick, addr: 0x06, data: sp.p3 & 0x1F });
+          const tpm = ticksPerMsAt(song, tick);
+          const msTick = (ms) => tick + Math.round(ms * tpm);
+          ops.push({ tick: msTick(sp.p1), type: 'ssgMixerCh', ch: ssgCh, mode: 2 });
+          for (let j = 0; j < sp.p3; j++)
+            ops.push({ tick: msTick(sp.p1 + sp.p4 + j), addr: 0x06, data: (sp.p3 - 1 - j) & 0x1F });
+        }
       } else if (ev.env && ev.env.some(v => v !== 0)) {
         const envOp = { tick, type: 'ssgEnv', ch: ssgCh, env: ev.env, vol127: ssgVol127, gateTicks: Math.round(ev.gate) };
         if (ev.envInt !== undefined) envOp.envInt = ev.envInt; // ESP (v26)
@@ -423,7 +460,7 @@ export class YM2608Driver {
         // on the volume register (suppressed while an envelope --
         // soft or hardware -- owns the volume, as in the genuine
         // driver).
-        const trem = tremoloSteps(ev, noteLen);
+        const trem = tremoloSteps(ev, noteLen, ticksPerMsAt(song, ev.tick));
         if (trem) for (const s of trem) {
           const v = Math.max(0, Math.min(127, ssgVol127 + s.offset));
           ops.push({ tick: tick + s.dt, addr: volAddr, data: Math.trunc(15 * v / 127) });

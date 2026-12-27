@@ -36,7 +36,9 @@
 //     pan bits (0x80/0x40) + volume (trunc(vol * 31 / 127)); the
 //     key trigger is the 0x100 mask written by rhythmControl() and
 //     the note end is a dump (0x100 | 0x80). The R command writes
-//     the total level 0x101 = trunc(v * 63 / 127).
+//     the total level 0x101 = trunc(v * 63 / 127). The RP command
+//     (module-wide m_bPart, R03/v34) suppresses key-on for A
+//     channels whose bit 1<<(ch-10) is clear while it is nonzero.
 //   ch 16 ADPCM-B: P samples with bank 0, converted at load to
 //     ADPCM-B (32000 Hz). deltaN is computed at key-on ONLY
 //     (setToneNo merely stores the tone; mid-note pitch moves
@@ -48,8 +50,8 @@
 // adpcm.js) and decoded by the OPNB core adapter (engine/
 // opnb-core.js); the ops below carry file references, like SPW.
 
-import { YM2608Driver } from './ym2608.js?v=v33';
-import { pitchEvents, tremoloSteps } from './ym2151.js?v=v33';
+import { YM2608Driver } from './ym2608.js?v=v34';
+import { pitchEvents, tremoloSteps, ticksPerMsAt } from './ym2151.js?v=v34';
 
 export class YM2203Driver extends YM2608Driver {
   constructor(moduleNo) {
@@ -113,7 +115,31 @@ export class YM2610Driver extends YM2608Driver {
     const pcmTable = song.pcm[this.module] || {};
     let masked = !!chan.maskedInit;
     const ends = this.noteEnds(chan);
+    // RP rhythm-part mask (R03, v34): module-wide state in the
+    // genuine sequencer — an RP executed by ANY channel of the
+    // module gates the ADPCM-A key-ons of all of them
+    // (MdlDrvYM2610::onKey: while m_bPart != 0, a channel whose
+    // bit 1<<(ch-10) is clear returns without keying on; mask 0
+    // enables every channel). RP events from other channels
+    // apply in genuine drive order (tick, then channel
+    // ascending); this channel's own RP events apply in stream
+    // order as the loop reaches them.
+    const others = [];
+    for (const c of song.channels || []) {
+      if (c.module !== this.module || c.ch === chan.ch) continue;
+      for (const e of c.events) if (e.type === 'rhythmPart') others.push({ tick: e.tick, ch: c.ch, value: e.value });
+    }
+    others.sort((x, y) => (x.tick - y.tick) || (x.ch - y.ch));
+    let oi = 0, rpMask = 0;
+    const applyOthers = (tick) => {
+      while (oi < others.length
+        && (others[oi].tick < tick || (others[oi].tick === tick && others[oi].ch < chan.ch))) {
+        rpMask = others[oi].value; oi++;
+      }
+    };
     for (const ev of chan.events) {
+      applyOthers(ev.tick);
+      if (ev.type === 'rhythmPart') { rpMask = ev.value; continue; }
       if (ev.type === 'mask') { masked = !!ev.value; continue; }
       if (ev.type === 'rhythmVol') {
         const rop = this.rhythmOp(ev.tick, ev.value);
@@ -122,6 +148,7 @@ export class YM2610Driver extends YM2608Driver {
       }
       if (ev.type !== 'note') continue;
       if (masked) continue;
+      if (rpMask !== 0 && !(rpMask & (1 << a))) continue; // RP gate: the genuine onKey returns without keying on
       const num = ev.tone;
       if (num === null || num === undefined) continue;
       const pcm = pcmTable[num];
@@ -132,7 +159,7 @@ export class YM2610Driver extends YM2608Driver {
         tick: ev.tick, type: 'adpcmA', ch: a, num, file: pcm.file,
         vol: Math.trunc(v127 * 31 / 127), pan: bits,
       });
-      const trem = tremoloSteps(ev, Math.max(0, (ends.get(ev) ?? ev.tick) - ev.tick));
+      const trem = tremoloSteps(ev, Math.max(0, (ends.get(ev) ?? ev.tick) - ev.tick), ticksPerMsAt(song, ev.tick));
       if (trem) for (const s of trem) {
         const v = Math.max(0, Math.min(127, v127 + s.offset));
         ops.push({ tick: ev.tick + s.dt, type: 'adpcmAVol', ch: a, vol: Math.trunc(v * 31 / 127), pan: bits });
@@ -170,14 +197,14 @@ export class YM2610Driver extends YM2608Driver {
       // deltaN registers — no mid-note pitch ops for this channel).
       const noteLen = Math.max(0, (ends.get(ev) ?? ev.tick) - ev.tick);
       const gliding = ev.glideFrom !== null && ev.glideFrom !== undefined;
-      const pe = gliding ? null : pitchEvents(ev, noteLen);
+      const pe = gliding ? null : pitchEvents(ev, noteLen, ticksPerMsAt(song, ev.tick));
       const startMidi = gliding ? ev.glideFrom : (pe ? pe.start64 / 64 : ev.midi);
       ops.push({
         tick: ev.tick, type: 'adpcmB', ch: 0, num, file: pcm.file,
         deltaN: deltaNFor(startMidi),
         vol: Math.min(255, v127 * 2 + 1), pan: panBitsOf(ev),
       });
-      const trem = tremoloSteps(ev, noteLen);
+      const trem = tremoloSteps(ev, noteLen, ticksPerMsAt(song, ev.tick));
       if (trem) for (const s of trem) {
         const v = Math.max(0, Math.min(127, v127 + s.offset));
         ops.push({ tick: ev.tick + s.dt, type: 'adpcmBVol', ch: 0, vol: Math.min(255, v * 2 + 1) });

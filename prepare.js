@@ -8,10 +8,11 @@
 // data is an ArrayBuffer (browser) or Buffer (Node) holding the raw
 // .wav / .mpd file bytes.
 
-import { compileMML } from './compiler.js?v=v33';
-import { buildSongOps } from './song-builder.js?v=v33';
-import { decodeSampleFile } from './mpd.js?v=v33';
-import { convertSampleForAdpcm } from './adpcm.js?v=v33';
+import { compileMML } from './compiler.js?v=v34';
+import { buildSongOps } from './song-builder.js?v=v34';
+import { decodeSampleFile } from './mpd.js?v=v34';
+import { convertSampleForAdpcm } from './adpcm.js?v=v34';
+import { sppcmNoiseSample } from './sppcm-device.js?v=v34';
 
 // Compile + build. Throws on hard failures; soft problems are in
 // song.diagnostics (unsupported-command counts and notes).
@@ -84,6 +85,38 @@ export function resolveSamples(song, store) {
     const ch0 = new Float32Array(32), ch1 = new Float32Array(32);
     for (let i = 0; i < 32; i++) { const v = (wave[i] || 0) / 128; ch0[i] = v; ch1[i] = v; }
     sampleData['@w' + num] = { ch0, ch1, rate: 8371.2, loop: { start: 0, end: 32 }, bits: 16, chs: 2 };
+  }
+  // @t tone-table waveforms (v34 R14/R28): the genuine
+  // changeTone fallback -- an SPW/SPPCM tone number with no P
+  // sample (and no @w) plays the first 32 bytes of its tone
+  // parameter record (storage order [AL, FB, OP1 x11, OP2 x11,
+  // OP3 x8], the record's leading 2-byte number excluded) as a
+  // waveform at the same fixed rate as @w. Synthesized for every
+  // tone without an @w; the drivers consult it only after P and
+  // @w, per module, exactly like the genuine lookup.
+  for (const [num, tone] of Object.entries(song.tones || {})) {
+    if ((song.waves || {})[num]) continue;
+    const bytes = [tone.al || 0, tone.fb || 0];
+    for (const op of (tone.ops || [])) for (const v of op) bytes.push(v || 0);
+    if (bytes.length < 32) continue;
+    const ch0 = new Float32Array(32), ch1 = new Float32Array(32);
+    for (let i = 0; i < 32; i++) {
+      const b = bytes[i] > 127 ? bytes[i] - 256 : bytes[i];
+      const v = b / 128; ch0[i] = v; ch1[i] = v;
+    }
+    sampleData['@t' + num] = { ch0, ch1, rate: 8371.2, loop: { start: 0, end: 32 }, bits: 16, chs: 2 };
+  }
+  // @noise<mode> tables (v34 R14): the SPPCM device's generated
+  // noise tables for M3/M4/M5, exposed as looping samples so the
+  // SPW VOICE path can sound noise modes too (the device path
+  // uses sppcmNoise ops and never looks these up). Same fixed
+  // rate as @w, so ratio playback equals trunc(32 * hz).
+  for (const mode of [3, 4, 5]) {
+    const ns = sppcmNoiseSample(mode);
+    if (!ns) continue;
+    const ch0 = new Float32Array(ns.frames), ch1 = new Float32Array(ns.frames);
+    for (let i = 0; i < ns.frames; i++) { ch0[i] = ns.data[i * 2] / 32768; ch1[i] = ns.data[i * 2 + 1] / 32768; }
+    sampleData['@noise' + mode] = { ch0, ch1, rate: 8371.2, loop: { start: 0, end: ns.frames }, bits: 16, chs: 2 };
   }
   // YM2610 (v30): samples referenced by a YM2610 module are
   // converted to ADPCM at load, exactly as the genuine driver
@@ -170,7 +203,21 @@ export function workletChannels(song, built, { loops = true } = {}) {
     const endTick = ch ? ch.totalTicks : (co.ops.length ? co.ops[co.ops.length - 1].tick : 0);
     const loopStartTick = loops && ch && ch.loopTick !== null && ch.loopTick !== undefined && ch.totalTicks > ch.loopTick
       ? ch.loopTick : null;
-    out.push({ module: co.module, ch: co.ch, ops: co.ops, loopStartTick, endTick });
+    const entry = { module: co.module, ch: co.ch, ops: co.ops, loopStartTick, endTick };
+    // v34 R01 (J fast-forward): the compiler computed each
+    // channel's audible start. State ops (EF / SPPCM EF / H-M
+    // registers) before the start point still took effect
+    // during the genuine fast-forward, so they are retimed to
+    // the start tick (on COPIES -- the built stream is shared);
+    // note/key ops before it stay in the stream and are simply
+    // never reached, because the worklet starts past them.
+    if (ch && ch.jumpStartTick !== undefined && ch.jumpStartTick !== null) {
+      entry.jumpStartTick = ch.jumpStartTick;
+      entry.ops = co.ops.map(op => (op.tick < ch.jumpStartTick
+        && (op.type === 'ef' || op.type === 'sppcmEf' || op.type === 'sppcmReg'))
+        ? { ...op, tick: ch.jumpStartTick } : op);
+    } else if (ch && ch.jumpDone) entry.jumpDone = true;
+    out.push(entry);
   }
   return out;
 }

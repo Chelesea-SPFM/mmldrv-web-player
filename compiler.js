@@ -536,6 +536,40 @@ export function compileMML(text) {
     // 2026-12-22). Fields 3/4 are [^,]* + trim, as before.
     if ((m = s.match(/^P(\d+)\s*,\s*(\d+)\s*,([^,]*),([^,]*),(.+)$/))) {
       const mod = +m[1], num = +m[2];
+      // Filename-first variant (v34, R07/R08 real-data audit):
+      // P<mod>,<no>,<file>,<n>,<bank> — the sample file sits in
+      // the base slot and the bank is the LAST field. Genuine
+      // mmldrv2 rejects such a line (getPcmBaseFreq consumes the
+      // filename's first letter as a tone, then fails the comma
+      // check and aborts the whole load), but files authored in
+      // this layout are self-consistent — in the provided
+      // YM2610 data the ADPCM-A channels reference exactly the
+      // trailing-1 entries and the ADPCM-B channel the
+      // trailing-0 ones — so the WEB player accepts the variant
+      // as a compatibility extension: base defaults to o4c and
+      // the trailing field is the bank. The middle numeric
+      // field has no counterpart in the current genuine format
+      // (the old HiRate field was removed and fixed to 1 in
+      // sounddata.cpp) and is ignored. Detection is strict so
+      // genuine lines can never fall into this branch: field 3
+      // must NOT parse as a genuine base (empty / Hz digits /
+      // o<oct><note> / bare tone) and must end in .wav/.mpd,
+      // with fields 4 and 5 both numeric.
+      {
+        const f3 = m[3].trim(), f4 = m[4].trim(), f5 = m[5].trim();
+        const genuineBase = f3 === '' || /^\d+$/.test(f3)
+          || /^o\d+[a-g][+-]?$/i.test(f3) || /^[a-g][+-]?$/i.test(f3);
+        if (!genuineBase && /\.(wav|mpd)$/i.test(f3) && /^\d+$/.test(f4) && /^\d+$/.test(f5)) {
+          const file = f3.replace(/[¥\\]/g, '/').split('/').pop();
+          const entry = { baseMidi: 60, file }; // no base field: o4c, as genuine's default
+          Object.defineProperty(entry, 'bank', {
+            value: parseInt(f5, 10), writable: true, enumerable: false, configurable: true,
+          });
+          (song.pcm[mod] ||= {})[num] = entry;
+          song.diagnostics.notes.push(`P${mod},${num}: ファイル名先行形式（P<mod>,<no>,<file>,<n>,<bank>）として解釈しました（base=o4c、第4フィールドは無視、bank=${f5}）`);
+          continue;
+        }
+      }
       let baseMidi = 60; // default o4c
       const b = m[3].trim();
       const bm = b.match(/^o(\d+)([a-g])([+-]?)$/i);
@@ -628,6 +662,7 @@ export function compileMML(text) {
 
   // ---- per-channel tokenize ----
   const tempoAt = new Map();
+  const tempoEvents = []; // v34 R09: {tick, tempo, module, ch, seq}
   for (const r of groupRefs)
     if (!song.groups[r.grp])
       song.diagnostics.lineIssues.push({ line: r.line, message: `グループ G${r.grp} が |G で定義されていません` });
@@ -647,6 +682,9 @@ export function compileMML(text) {
       : chip === 'SSG' ? 'SSG'
       : (chip === 'SPW' || chip === 'SPPCM') ? 'PCM' : null;
     ch.maskedInit = !!((song.masks || {})[ch.module] || []).includes(ch.ch);
+    // v34 R13: the module's LAST channel starts at iVolume 127
+    // (the setCannnels addressing bug, see compileChannel).
+    const isLastCh = ch.ch === (MODULE_TYPES[song.moduleDefs[ch.module]?.token]?.channels || -1);
     let evs;
     try {
       // v27: join the parts' origins in lockstep with their texts.
@@ -659,7 +697,7 @@ export function compileMML(text) {
         joinedOrigins = [];
         for (const p of ch.parts) joinedOrigins = joinedOrigins.concat(p.origins);
       }
-      evs = compileChannel(ch.parts.map(p => p.text).join(''), song, diag, chanType, joinedOrigins, macroOrigins, lineStarts); // channel stream is continuous across lines (ties can cross line breaks)
+      evs = compileChannel(ch.parts.map(p => p.text).join(''), song, diag, chanType, joinedOrigins, macroOrigins, lineStarts, isLastCh); // channel stream is continuous across lines (ties can cross line breaks)
     } catch (e) {
       // Token-level errors cannot be attributed to an exact line (the
       // stream is macro/loop-expanded), so use the channel's first
@@ -667,13 +705,22 @@ export function compileMML(text) {
       if (e && typeof e === 'object' && e.line === undefined) e.line = ch.firstLine;
       throw e;
     }
-    for (const e of evs) if (e.type === 'tempo') tempoAt.set(e.tick, e.tempo);
+    for (const e of evs) if (e.type === 'tempo') tempoEvents.push({ tick: e.tick, tempo: e.tempo, module: ch.module, ch: ch.ch, seq: tempoEvents.length });
     ch.chip = chip;
     ch.events = evs.filter(e => e.type !== 'tempo');
     ch.totalTicks = evs.endTick ?? evs.reduce((mx, e) => Math.max(mx, e.tick + (e.dur || 0)), 0);
     ch.loopTick = evs.loopTick ?? null;
     song.channels.push(ch);
   }
+  // v34 R09: ONE shared tempo. Within one drive() pass the
+  // genuine sequencer walks channels in module-then-channel
+  // order and a TEMPO command takes effect the moment it is
+  // executed, so at equal ticks the LAST command in (module,
+  // ch) order wins -- not the last in file order as before.
+  // (Loop-body re-execution and the phase reset on a tempo
+  // command remain unmodelled by the static map; see SPEC.)
+  tempoEvents.sort((a, b) => a.tick - b.tick || a.module - b.module || a.ch - b.ch || a.seq - b.seq);
+  for (const te of tempoEvents) tempoAt.set(te.tick, te.tempo);
   if (tempoAt.size) {
     song.tempoMap = [...tempoAt.entries()].sort((a, b) => a[0] - b[0]).map(([tick, tempo]) => [tick, tempo]);
     if (song.tempoMap[0][0] !== 0) song.tempoMap.unshift([0, song.tempoMap[0][1]]);
@@ -711,11 +758,75 @@ export function compileMML(text) {
   }
   song.totalTicks = song.channels.reduce((mx, c) => Math.max(mx, c.totalTicks), 0);
   song.channels.sort((a, b) => a.module - b.module || a.ch - b.ch);
+  // v34 R29: module-number gaps. The genuine loader indexes
+  // modules by position, so a gap (|M2 with no |M1) shifts every
+  // later module onto the wrong definition (an out-of-bounds
+  // hazard in the original, NOT reproduced). WEB policy: module
+  // numbers always mean what they say; a gap is noted, never
+  // silently renumbered.
+  {
+    const defined = Object.keys(song.modules).map(Number).sort((a, b) => a - b);
+    if (defined.length && defined.some((m, idx) => m !== idx + 1))
+      song.diagnostics.notes.push(`モジュール番号に欠番があります（M${defined.join(', M')}）。WEB版では番号どおりに扱います`);
+  }
+  // v34 R01: J fast-forward. The genuine header total counts
+  // every J in every channel (macros included, since they are
+  // inlined). At load, the sequencer runs drive() in a tight
+  // loop with all key on/off, tone and volume output suppressed
+  // until the counter drains; playback then starts from whatever
+  // position each channel had reached. Simulate the executions
+  // on the shared elapsed-tick axis (channels advance in
+  // lockstep; loop-segment Js re-execute on every pass) and
+  // record each channel's audible start: jumpStartTick (a local
+  // tick in its looping stream) or jumpDone (it had already
+  // ended). prepare.js turns these into worklet start offsets.
+  {
+    let totalJ = 0;
+    for (const c of song.channels) for (const e of c.events) if (e.type === 'jump') totalJ++;
+    if (totalJ > 0) {
+      const execs = []; // [globalTick, module, ch]
+      const looping = [];
+      for (const c of song.channels) {
+        const js = c.events.filter(e => e.type === 'jump');
+        if (!js.length) continue;
+        for (const j of js) execs.push([j.tick, c.module, c.ch]);
+        if (c.loopTick !== null && c.loopTick !== undefined && c.totalTicks > c.loopTick
+          && js.some(j => j.tick >= c.loopTick)) looping.push(c);
+      }
+      // Loop passes: generate round by round (ALL looping
+      // channels together) until the smallest tick a future
+      // round could still add exceeds the current total-th
+      // execution -- only then is that execution final.
+      execs.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+      for (let round = 1; looping.length && round <= 100000; round++) {
+        if (execs.length >= totalJ) {
+          const cand = execs[totalJ - 1][0];
+          const nextMin = Math.min(...looping.map(c =>
+            c.totalTicks + round * (c.totalTicks - c.loopTick)
+            + Math.min(...c.events.filter(j => j.type === 'jump' && j.tick >= c.loopTick).map(j => j.tick - c.loopTick))));
+          if (nextMin > cand) break;
+        }
+        for (const c of looping)
+          for (const j of c.events)
+            if (j.type === 'jump' && j.tick >= c.loopTick)
+              execs.push([c.totalTicks + (round - 1) * (c.totalTicks - c.loopTick) + (j.tick - c.loopTick), c.module, c.ch]);
+        execs.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+      }
+      const tStar = execs[Math.min(totalJ, execs.length) - 1][0];
+      song.jumpTicks = tStar;
+      for (const c of song.channels) {
+        if (tStar < c.totalTicks) c.jumpStartTick = tStar;
+        else if (c.loopTick !== null && c.loopTick !== undefined && c.totalTicks > c.loopTick)
+          c.jumpStartTick = c.loopTick + (tStar - c.totalTicks) % (c.totalTicks - c.loopTick);
+        else c.jumpDone = true;
+      }
+    }
+  }
   song.diagnostics.lineIssues.sort((a, b) => (a.line ?? 1e9) - (b.line ?? 1e9));
   return song;
 }
 
-function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc = null, srcLineStarts = null) {
+function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc = null, srcLineStarts = null, initVol127 = false) {
   const events = [];
   const flags = song.flags || {};
   const st = {
@@ -736,10 +847,17 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
     // which is also the state an APL command itself resets to).
     relVol: 0, onceQ: null, onceGate: null,
     toneMove: 0, arp: null, arpCount: 0, autoPol: null, prevMidi: null,
-    spEnv: null,   // ES state {mode,typ,p1,p2} while a special envelope is active
+    spEnv: null,   // ES state {mode,typ,p1,p2,p3,p4} while a special envelope is active
     envOff: false, // ES turns the soft envelope off (bEnv = false) until the next E
     envInt: 20,
   };
+  // v34 R13: the genuine SoundModule::setCannnels bug (soundmodule
+  // .cpp 82-86) appends VOLUME 127 commands addressed to the
+  // channel NUMBER equal to the channel COUNT, repeated count
+  // times -- so a module's LAST channel (and only it) starts
+  // playback at iVolume 127 (iVol15 = -1 sentinel) instead of
+  // the runtime default 64 every other channel gets.
+  if (initVol127) { st.iVolume = 127; st.vol = 127; st.volScale = 127; }
   // v27 position tracking: `o` is the origins array parallel to
   // the working string `s`. Each expansion stage runs its tracked
   // twin alongside; the twin's text must equal the untracked
@@ -995,7 +1113,7 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
       if (!isRest) {
         skipSp();
         let extra = 0;
-        while (s[i] === ':' && extra < 5) {
+        while (s[i] === ':') {
           i++; extra++;
           skipSp();
           while (s[i] === '>' || s[i] === '<') i++; // per-tone octave offsets; the channel octave does not move
@@ -1007,17 +1125,33 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
           if (s[i] === '%') { i++; readNum(false); while (s[i] === '.') i++; }
           else noteDuration();
           skipSp();
+          // Beyond the 6th tone the genuine parser errors out
+          // ("chords are up to 6 tones"); WEB keeps parsing the
+          // extra tones in full but discards them silently apart
+          // from this diagnostic, so they never sound as notes.
+          if (extra > 5) diag('chord:>6');
         }
       }
-      // ONCE_Q (genuine drive() TONE case): a pending %n replaces
-      // BOTH the length and the gate of the next tone (rests do not
-      // consume it). gateOf() reads st.onceGate while this note is
-      // emitted / tie-merged; it is cleared at the end of the branch.
-      if (!isRest && st.onceQ !== null) { dur = st.onceQ; st.onceGate = st.onceQ; st.onceQ = null; }
       // Genuine tests the tie '&' after a skipSpace() past the
       // length, so "c4 &c4" ties.
       skipSp();
       const tied = s[i] === '&';
+      // ONCE_Q (genuine mmldrv.cpp TONE / TONE_REP cases, v34 R11):
+      // - a REP segment (this tone is followed by '&', so the
+      //   parser emitted TONE_REP): a pending %n replaces the
+      //   segment LENGTH but is NOT consumed -- it stays pending
+      //   and applies again to the final TONE segment.
+      // - a TONE: %n applies (length AND gate replaced, then
+      //   consumed) ONLY when iQTick == 0. While a Q/q tick gate
+      //   is in effect the pending %n is neither applied nor
+      //   consumed (it survives until the gate mode changes).
+      // Rests never consume it. gateOf() reads st.onceGate while
+      // this note is emitted / tie-merged; it is cleared at the
+      // end of the branch.
+      if (!isRest && st.onceQ !== null && (tied || !(st.qTick > 0))) {
+        dur = st.onceQ; st.onceGate = st.onceQ;
+        if (!tied) st.onceQ = null;
+      }
       if (!isRest) {
         const midi = (st.oct + 1) * 12 + SEMI[c] + acc + st.transpose;
         if (pendingTie && pendingTie.midi === midi) {
@@ -1119,10 +1253,19 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
         // against the reference recording (bass {g16b}&b16 reaches the
         // target in ~48 ticks; melody {f4>f}&f4&f8 in ~192).
         let total = notes[0].dur;
-        // ONCE_Q applies to TONE_POL too (the {} group is one TONE
-        // token): length and gate are both replaced, and the slide
-        // spans the replaced length.
-        if (st.onceQ !== null) { total = st.onceQ; st.onceGate = st.onceQ; st.onceQ = null; }
+        // ONCE_Q for the { } group (one TONE_POL / TONE_POL_REP
+        // token), v34 R11: the same TONE / TONE_REP distinction as
+        // plain notes applies, decided by the tie-OUT '&' after
+        // the closing brace (peeked here; consumed further below).
+        // POL_REP (tie-out): the length is replaced but the %n is
+        // NOT consumed. POL: applies (and is consumed) only when
+        // iQTick == 0; the slide spans the replaced length.
+        let bk = i; while (s[bk] === ' ' || s[bk] === '\t') bk++;
+        const braceTieOut = s[bk] === '&';
+        if (st.onceQ !== null && (braceTieOut || !(st.qTick > 0))) {
+          total = st.onceQ; st.onceGate = st.onceQ;
+          if (!braceTieOut) st.onceQ = null;
+        }
         // Tie-in (X&{...}): in the original driver the tied-in note
         // is TONE_REP -- it SOUNDS at the group's start pitch for
         // its full length (gate infinite, no key-off), and the
@@ -1181,7 +1324,12 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
           i++; const frac = readNum(false);
           if (frac !== null) tempo = (n * 100 + (frac < 10 ? frac * 10 : frac)) / 100;
         }
-        events.push({ type: 'tempo', tick: st.tick, tempo });
+        // v34 R30: a tempo of 0 would freeze the genuine
+        // sequencer (m_dTemp = 0 stops drive() advancing -- a
+        // genuine hang, not reproduced); WEB ignores it with a
+        // diagnostic and keeps the previous tempo.
+        if (tempo > 0) events.push({ type: 'tempo', tick: st.tick, tempo });
+        else diag('tempo:<=0');
       }
       continue;
     }
@@ -1201,7 +1349,14 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
       continue;
     }
     if (c === 'Q') { i++; const n = readNum(false); if (n !== null) { st.qTick = n; st.q = 8; } continue; }
-    if (c === '%') { i++; const n = readNum(false); if (n !== null) st.onceQ = n; continue; } // ONCE_Q: consumed by the next tone (see the note branch)
+    if (c === '%') { // ONCE_Q: consumed by the next tone (see the
+      // note branch). The genuine parser range-checks 1..768 and
+      // errors outside it; WEB ignores out-of-range values with a
+      // diagnostic instead (v34 R30, safe-side validation).
+      i++; const n = readNum(false);
+      if (n !== null) { if (n >= 1 && n <= 768) st.onceQ = n; else diag('onceq:range'); }
+      continue;
+    }
     if (c === 'v' || c === 'V') {
       const isV = c === 'V'; i++;
       skipSp(); // genuine: skipSpace() between the letter and the +/-
@@ -1300,18 +1455,16 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
         }
         // ES mode,type,param1,param2,param3,param4 (SP_ENV): the
         // event is consumed by the YM2608 SSG driver (hardware
-        // envelope modes 1/3; mode 2 is a dedicated drum-synthesis
-        // state machine -- see docs/COMMAND_AUDIT.md). The
-        // sequencer also derives the tone-move state from ES:
-        // mode2/type0 sets iToneMove = -param3, every other ES
-        // clears it (mmldrv.cpp SP_ENV case).
+        // envelope modes 1/3; mode 2 drum synthesis implemented
+        // in v34 R19). The sequencer also derives the tone-move
+        // state from ES: mode2/type0 sets iToneMove = -param3,
+        // every other ES clears it (mmldrv.cpp SP_ENV case).
         const params = readParams();
         const mode = params[0] ?? 0, typ = params[1] ?? 0;
         events.push({ type: 'spEnv', tick: st.tick, mode, typ, p1: params[2] ?? 0, p2: params[3] ?? 0, p3: params[4] ?? 0, p4: params[5] ?? 0 });
         st.toneMove = (mode === 2 && typ === 0) ? -(params[4] ?? 0) : 0;
-        st.spEnv = mode > 0 ? { mode, typ, p1: params[2] ?? 0, p2: params[3] ?? 0 } : null;
+        st.spEnv = mode > 0 ? { mode, typ, p1: params[2] ?? 0, p2: params[3] ?? 0, p3: params[4] ?? 0, p4: params[5] ?? 0 } : null;
         st.envOff = true; // SP_ENV clears bEnv in the genuine sequencer
-        if (mode === 2) diag('ES-mode2');
         continue;
       }
       if (s[i] === 'G') { // EG s1,s2,s3,s4: SSG-EG (YM2608 FM channels)
@@ -1368,7 +1521,15 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
     }
     if (c === 'L') { i++; const type = readNum(false); const params = readParams(); st.lfo = { type: type ?? 0, params }; continue; }
     if (c === 'F') { st.ended = true; i++; continue; }
-    if (c === 'J') { i++; continue; } // JUMP: a load-time seek counter in the genuine sequencer; a no-op during playback (it is NOT a loop point -- that is ¥). Before v26 it was misused as a loop-point fallback.
+    if (c === 'J') { // JUMP (v34 R01): the genuine header counts
+      // EVERY J in every channel; at load the sequencer fast-
+      // forwards (all key on/off, tone and volume changes
+      // suppressed, positions advancing) until the counter drains.
+      // Record the event; compileMML's post-pass computes each
+      // channel's audible start position from the total count.
+      // (It is NOT a loop point -- that is ¥.)
+      i++; events.push({ type: 'jump', tick: st.tick }); continue;
+    }
     if (c === 'T') { // T[-]n: constant tone move per tick (MOVE),
       // in 1/64 semitones, |n| < 256 in the genuine parser. Must
       // not be confused with the lowercase 't' tempo command.
@@ -1465,7 +1626,19 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
         if (n !== null) st.relVol = Math.max(-15, Math.min(15, n));
         continue;
       }
-      if (s.startsWith('RP', i)) { i += 2; readNum(false); diag('RP'); continue; } // setRhythmPart only stores a value no chip reads (genuine no-op)
+      if (s.startsWith('RP', i)) { // RP rhythm part (R03, v34): module-wide key-on mask for the
+        // ADPCM rhythm channels. The genuine sequencer dispatches
+        // MMLDRV_CMD_RHYTHM_PART to the module driver's
+        // setRhythmPart (mmldrv.cpp), and MdlDrvYM2610::onKey /
+        // MdlDrvYM2608::onKey refuse key-on for rhythm channels
+        // whose bit (1 << (ch-10)) is clear while the mask is
+        // nonzero (mask 0 = all channels). Recorded as an event;
+        // the YM2610 driver applies it (opn-family.js). The old
+        // "no chip reads it" note was wrong for the OPN family.
+        i += 2; const n = readNum(false);
+        if (n !== null) events.push({ type: 'rhythmPart', tick: st.tick, value: n & 0xFF });
+        continue;
+      }
       i++; const n = readNum(false);
       if (n !== null) events.push({ type: 'rhythmVol', tick: st.tick, value: Math.max(0, Math.min(127, n)) });
       continue;
