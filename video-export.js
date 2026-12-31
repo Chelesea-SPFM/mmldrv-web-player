@@ -51,13 +51,13 @@
 // The MP4 muxer, the audio path, the loop rule and the
 // completion guard are untouched by this style.
 
-import { APP_VERSION } from './version.js?v=v34';
+import { APP_VERSION } from './version.js?v=v35';
 import {
   EXPORT_SAMPLE_RATE, loadEngineClass, renderSongToPcm,
   applyFadeOut, audibleFrames, loopBudget,
-} from './wav-export.js?v=v34';
-import { Mp4Muxer } from './mp4-muxer.js?v=v34';
-import { tickToSec } from './compiler.js?v=v34';
+} from './wav-export.js?v=v35';
+import { Mp4Muxer } from './mp4-muxer.js?v=v35';
+import { tickToSec } from './compiler.js?v=v35';
 
 // Generation marker (same pattern as wav-export, v19): app.js
 // compares this against its own APP_VERSION before every video

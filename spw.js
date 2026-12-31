@@ -7,7 +7,7 @@
 // Samples whose data could not be decoded (.mpd, pending research) are
 // flagged at build time by the app, not here.
 
-import { glideSteps, pitchEvents, tremoloSteps, ticksPerMsAt } from './ym2151.js?v=v34';
+import { glideSteps, pitchEvents, tremoloSteps, ticksPerMsAt } from './ym2151.js?v=v35';
 
 export class SPWDriver {
   constructor(moduleNo) { this.module = moduleNo; }

@@ -14,7 +14,7 @@
 // deltaN directly: step = (deltaN/65536) * 55555.5 / sampleRate,
 // which reproduces the driver's dFreq = 32000 * hz/baseHz.
 
-import { decodeA, decodeB } from './adpcm.js?v=v34';
+import { decodeA, decodeB } from './adpcm.js?v=v35';
 
 export class OPNBCore {
   constructor(fmCore, sampleRate) {

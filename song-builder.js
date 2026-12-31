@@ -5,10 +5,24 @@
 // ops such as the YM2608 0x29 mode write). built.ops remains the
 // tick-sorted merge of everything, kept for the compile fingerprint
 // and offline tools.
-import { YM2151Driver, OPM_CLOCK } from './ym2151.js?v=v34';
-import { YM2608Driver } from './ym2608.js?v=v34';
-import { YM2203Driver, YM2610Driver, SSGDriver } from './opn-family.js?v=v34';
-import { SPWDriver } from './spw.js?v=v34';
+import { YM2151Driver, OPM_CLOCK } from './ym2151.js?v=v35';
+import { YM2608Driver } from './ym2608.js?v=v35';
+import { YM2203Driver, YM2610Driver, SSGDriver } from './opn-family.js?v=v35';
+import { SPWDriver } from './spw.js?v=v35';
+
+// Append without spreading: a single channel can legitimately hold
+// several hundred thousand ops (per-tick tone movement over a long
+// song — ys2_02 M1:3 has 271,892), and `push(...ops)` overflows the
+// argument/stack limit (RangeError around 130k elements in V8),
+// which made such songs fail to load at all (v35). Chunked spread
+// keeps the speed and removes the ceiling.
+export function pushAll(target, items) {
+  const CHUNK = 8192;
+  for (let i = 0; i < items.length; i += CHUNK) {
+    target.push(...items.slice(i, i + CHUNK));
+  }
+  return target;
+}
 
 export function buildSongOps(song) {
   const modules = [];
@@ -62,7 +76,7 @@ export function buildSongOps(song) {
     perModule[ch.module].ops += ops.length;
     perModule[ch.module].notes += ch.events.filter(e => e.type === 'note').length;
     perModule[ch.module].channels.add(ch.ch);
-    allOps.push(...ops);
+    pushAll(allOps, ops);
   }
   for (const [mod, info] of Object.entries(perModule)) {
     modules.push({ module: +mod, chip: info.chip, ops: info.ops, notes: info.notes, channels: [...info.channels].sort((a, b) => a - b), ...(info.chip === 'YM2151' ? { clock: clockFor2151(+mod) } : {}) });

@@ -9,15 +9,15 @@
 // Ops are dispatched in segments between op timestamps
 // (sample-accurate to the op, rendering in sub-blocks).
 
-import { YM2151Core, YM2608Core } from './fm-core.js?v=v34';
-import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v34';
-import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v34';
-import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v34';
-import { SPWFx } from './spw-fx.js?v=v34';
-import { SPPCMDevice, sppcmNoiseSample } from './sppcm-device.js?v=v34';
-import { OPNBCore } from './opnb-core.js?v=v34';
-import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v34';
-import { QUARTER } from './compiler.js?v=v34';
+import { YM2151Core, YM2608Core } from './fm-core.js?v=v35';
+import { loadYmfm, YM2151YmfmCore, YM2608YmfmCore } from './ymfm-core.js?v=v35';
+import { loadFmgen, YM2151FmgenCore, YM2608FmgenCore } from './fmgen-core.js?v=v35';
+import { mixGainsFor, ssgTrimFor } from './mix-gains.js?v=v35';
+import { SPWFx } from './spw-fx.js?v=v35';
+import { SPPCMDevice, sppcmNoiseSample } from './sppcm-device.js?v=v35';
+import { OPNBCore } from './opnb-core.js?v=v35';
+import { createPcmEnv, triggerPcmEnv, stepPcmEnv } from './spw-env.js?v=v35';
+import { QUARTER } from './compiler.js?v=v35';
 
 // SPW rule-D tail fade (seconds), per sample class: after key-off the
 // voice plays out the current sample pass, but under a raised-cosine
