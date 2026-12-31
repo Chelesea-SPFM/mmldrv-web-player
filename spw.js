@@ -7,7 +7,7 @@
 // Samples whose data could not be decoded (.mpd, pending research) are
 // flagged at build time by the app, not here.
 
-import { glideSteps, pitchEvents, tremoloSteps, ticksPerMsAt } from './ym2151.js?v=v35';
+import { glideSteps, pitchEvents, tremoloSteps, ticksPerMsAt } from './ym2151.js?v=v36';
 
 export class SPWDriver {
   constructor(moduleNo) { this.module = moduleNo; }
@@ -67,12 +67,12 @@ export class SPWDriver {
       // being the NON-FM conversion trunc(v*127/15) for v notes (raw
       // value for V notes). Normalised here to a 0..1 gain factor.
       const v127 = ev.vStep !== null && ev.vStep !== undefined ? Math.trunc(ev.vStep * 127 / 15) : (ev.vol127 ?? 127);
-      const gainsFor = (v) => {
+      const gainsFor = (v, src = ev) => {
         const g = v / 127;
         let gL = g, gR = g;
-        if (ev.panLR) { gL = g * ev.panLR[0] / 127; gR = g * ev.panLR[1] / 127; }
-        else if (ev.pan === 1) gR = 0;
-        else if (ev.pan === 2) gL = 0;
+        if (src.panLR) { gL = g * src.panLR[0] / 127; gR = g * src.panLR[1] / 127; }
+        else if (src.pan === 1) gR = 0;
+        else if (src.pan === 2) gL = 0;
         return [gL, gR];
       };
       const [gainL, gainR] = gainsFor(v127);
@@ -111,6 +111,15 @@ export class SPWDriver {
       const trem = tremoloSteps(ev, noteLen, ticksPerMsAt(song, ev.tick));
       if (trem) for (const s of trem) {
         const [gL, gR] = gainsFor(Math.max(0, Math.min(127, v127 + s.offset)));
+        ops.push({ tick: ev.tick + s.dt, type: 'spwGain', ch: chan.ch, gainL: gL, gainR: gR });
+      }
+      // v36: tie state steps -- setVolume/changePan on the
+      // sounding voice (stream commands between tie segments;
+      // see compiler.js stateSteps), as spwGain updates carrying
+      // the step's own pan state.
+      if (ev.stateSteps) for (const s of ev.stateSteps) {
+        const sv127 = s.vStep !== null && s.vStep !== undefined ? Math.trunc(s.vStep * 127 / 15) : (s.vol127 ?? 127);
+        const [gL, gR] = gainsFor(sv127, s);
         ops.push({ tick: ev.tick + s.dt, type: 'spwGain', ch: chan.ch, gainL: gL, gainR: gR });
       }
     }
@@ -252,6 +261,14 @@ export class SPWDriver {
       const trem = tremoloSteps(ev, noteLen, ticksPerMsAt(song, ev.tick));
       if (trem) for (const s of trem)
         volOp(ev.tick + s.dt, ev, Math.max(0, Math.min(127, v127 + s.offset)));
+      // v36: tie state steps -- setVolume/changePan on the
+      // sounding voice (stream commands between tie segments):
+      // a vol op at each boundary carrying the step's volume and
+      // pan state (volOp reads pan/panLR off the passed state).
+      if (ev.stateSteps) for (const s of ev.stateSteps) {
+        const sv127 = s.vStep !== null && s.vStep !== undefined ? Math.trunc(s.vStep * 127 / 15) : (s.vol127 ?? 127);
+        volOp(ev.tick + s.dt, s, sv127);
+      }
       ops.push({ tick: ev.tick + Math.round(ev.gate), type: 'sppcmKey', ch: chan.ch, on: false });
     }
     return ops;

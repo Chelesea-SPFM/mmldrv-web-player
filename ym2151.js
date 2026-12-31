@@ -453,6 +453,31 @@ export class YM2151Driver {
       }
       ops.push({ tick, addr: 0x08, data: 0x78 | (ch - 1) }); // key on (all slots)
       ops.push({ tick: tick + Math.max(1, Math.round(ev.gate)), addr: 0x08, data: 0x00 | (ch - 1) }); // key off
+      // v36: tie state steps -- the genuine sequencer's setVolume /
+      // changePan on the sounding note (stream commands between
+      // tie segments; see compiler.js stateSteps): carrier TL
+      // rewrites like the tremolo path's, and a 0x20 rewrite
+      // carrying the tone's current FB/AL with the new pan bits
+      // (MdlDrvYM2151::changePan preserves the stored low bits).
+      if (ev.stateSteps) {
+        const stepTone = toneObj || st.toneObj;
+        const opOff = [0x00, 0x10, 0x08, 0x18];
+        let appliedVol = vol127, appliedPan = ev.pan;
+        for (const s of ev.stateSteps) {
+          if (stepTone && s.vol127 !== appliedVol) {
+            stepTone.ops.forEach((op, oi) => {
+              if (!OPM_CARRIERS[stepTone.al].includes(oi)) return;
+              ops.push({ tick: tick + s.dt, addr: 0x60 + opOff[oi] + (ch - 1), data: scaleTL(op[5], s.vol127, tlMode) });
+            });
+            appliedVol = s.vol127;
+          }
+          if (stepTone && s.pan !== appliedPan) {
+            const panBits = { 1: 0x40, 2: 0x80, 3: 0xC0 }[s.pan] ?? 0xC0;
+            ops.push({ tick: tick + s.dt, addr: 0x20 + (ch - 1), data: panBits | (stepTone.fb << 3) | stepTone.al });
+            appliedPan = s.pan;
+          }
+        }
+      }
     }
     return ops;
   }

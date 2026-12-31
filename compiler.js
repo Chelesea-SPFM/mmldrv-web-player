@@ -1155,6 +1155,36 @@ function compileChannel(src, song, diag, chanType, srcOrigins = null, macroSrc =
       if (!isRest) {
         const midi = (st.oct + 1) * 12 + SEMI[c] + acc + st.transpose;
         if (pendingTie && pendingTie.midi === midi) {
+          // v36: stream commands BETWEEN tie segments (v/V/p/pLR)
+          // execute at the segment boundary in the genuine
+          // sequencer: the parser emits each segment as its own
+          // TONE_REP and the commands in stream order, and
+          // mmldrv.cpp reaches them when the previous segment's
+          // time has elapsed, calling setVolume / changePan on the
+          // SOUNDING note. The merge must not swallow them (ys2_02's
+          // SSG pickups "v12 e64& v9 e4.." lost the v9 and sounded
+          // a full envelope step too loud for a second): record the
+          // changed state as a step at the segment's start offset;
+          // the drivers replay it as the same mid-note writes the
+          // genuine driver makes (SSG volume register / envelope
+          // level reference, FM carrier TLs and pan register, SPW
+          // voice gain). A step is recorded only when the state
+          // actually changed since the head segment (or the
+          // previous step), so songs whose ties carry no state
+          // changes compile byte-identically to before.
+          {
+            const base = pendingTie.stateSteps && pendingTie.stateSteps.length
+              ? pendingTie.stateSteps[pendingTie.stateSteps.length - 1] : pendingTie;
+            if (st.iVolume !== base.vol127
+              || (st.iVol15 ?? null) !== (base.vStep ?? null)
+              || st.pan !== base.pan
+              || JSON.stringify(st.panLR ?? null) !== JSON.stringify(base.panLR ?? null)) {
+              (pendingTie.stateSteps ||= []).push({
+                dt: pendingTie.dur, vol127: st.iVolume, vStep: st.iVol15,
+                pan: st.pan, panLR: st.panLR ? [...st.panLR] : null,
+              });
+            }
+          }
           // Tie rule of the original player (mmldrv.cpp): every tied
           // segment except the last is sent as TONE_REP (gate =
           // infinite, i.e. it sounds for its FULL length); only the

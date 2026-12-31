@@ -244,6 +244,16 @@ export class SSGCore {
   // channel's non-FM 0..127 volume. The previous implementation used
   // FM attack/decay time constants AND read the fields in the wrong
   // order (env[2] as SR, env[4] as SL). See docs/SRC_TRUTH.md.
+  // setVolume on a channel whose soft envelope is running (v36,
+  // tie state steps): MdlDrvSSG::setVolume stores m_iVolume and
+  // writes the volume register ONLY when the envelope is off;
+  // ssgEnv reads m_iVolume live on every action, so here only the
+  // running machine's chanVol changes. With no envelope running
+  // the driver has already written the register itself.
+  setEnvVol(ch, vol127) {
+    const e = this.softEnv[ch];
+    if (e) e.chanVol = vol127;
+  }
   setSoftEnv(ch, env, vol127, gateSec, intervalTicks) {
     if (!env) { this.softEnv[ch] = null; return; }
     this.softEnv[ch] = {

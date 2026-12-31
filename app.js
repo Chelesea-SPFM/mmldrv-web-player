@@ -14,23 +14,23 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v35';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v35';
-import { highlightText, markSelection } from './editor-highlight.js?v=v35';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v35';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v35';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v35';
-import * as playerRemoteModule from './player-remote.js?v=v35';
-import { APP_VERSION } from './version.js?v=v35';
-import { mixGainsFor } from './mix-gains.js?v=v35';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v35';
-import { encodeSjis } from './sjis-encode.js?v=v35';
-import { createStoreZip } from './zip-store.js?v=v35';
-import { loadSongGains, saveSongGains, parseSavedGains } from './gain-store.js?v=v35';
-import * as wavExportModule from './wav-export.js?v=v35';
-import * as videoExportModule from './video-export.js?v=v35';
-import * as followModule from './follow.js?v=v35';
-import * as editorHighlightModule from './editor-highlight.js?v=v35';
+import { tickToSec } from './compiler.js?v=v36';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v36';
+import { highlightText, markSelection } from './editor-highlight.js?v=v36';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v36';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v36';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v36';
+import * as playerRemoteModule from './player-remote.js?v=v36';
+import { APP_VERSION } from './version.js?v=v36';
+import { mixGainsFor } from './mix-gains.js?v=v36';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v36';
+import { encodeSjis } from './sjis-encode.js?v=v36';
+import { createStoreZip } from './zip-store.js?v=v36';
+import { loadSongGains, saveSongGains, parseSavedGains } from './gain-store.js?v=v36';
+import * as wavExportModule from './wav-export.js?v=v36';
+import * as videoExportModule from './video-export.js?v=v36';
+import * as followModule from './follow.js?v=v36';
+import * as editorHighlightModule from './editor-highlight.js?v=v36';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -2122,7 +2122,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v35');
+  await ctx.audioWorklet.addModule('worklet.js?v=v36');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -2205,11 +2205,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v35')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v36')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v35')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v36')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   const readyP = new Promise(res => { readyWaiter = res; });
@@ -2591,11 +2591,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v35')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v36')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v35')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v36')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }

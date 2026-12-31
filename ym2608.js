@@ -24,7 +24,7 @@
 // L command (vibrato) is likewise a sidecar op ('ssgVib'), consumed by
 // SSGCore.setVib with the same LFO model as the FM channels.
 
-import { CARRIERS, scaleTL, glideSteps, glideToneAt, pitchEvents, tremoloSteps, arpOffsetAt, ticksPerMsAt } from './ym2151.js?v=v35';
+import { CARRIERS, scaleTL, glideSteps, glideToneAt, pitchEvents, tremoloSteps, arpOffsetAt, ticksPerMsAt } from './ym2151.js?v=v36';
 
 export const OPNA_CLOCK = 7987200;
 // SSG section clock on real OPNA hardware: master / 4 = 1.9968 MHz, and
@@ -306,6 +306,29 @@ export class YM2608Driver {
       } else ops.push({ tick, type: 'vib', ch, depthSt: 0, rateHz: 0, delayTicks: 0, riseSteps: 0 });
       ops.push({ tick, addr: 0x28, data: 0xF0 | KEYCH[ch - 1] }); // key on all slots
       ops.push({ tick: tick + Math.max(1, Math.round(ev.gate)), addr: 0x28, data: KEYCH[ch - 1] }); // key off
+      // v36: tie state steps -- the genuine sequencer's setVolume /
+      // changePan on the sounding note (stream commands between
+      // tie segments; see compiler.js stateSteps): carrier TL
+      // rewrites and a pan-register write at each segment
+      // boundary, no key off/on. Mirrors the tremolo path's TL
+      // rewrites and fmToneOps' pan value.
+      if (ev.stateSteps) {
+        const stepTone = toneObj || st.toneObj;
+        let appliedVol = vol127, appliedPan = ev.pan;
+        for (const s of ev.stateSteps) {
+          if (stepTone && s.vol127 !== appliedVol) {
+            stepTone.ops.forEach((op, oi) => {
+              if (!CARRIERS[stepTone.al].includes(oi)) return;
+              ops.push({ tick: tick + s.dt, addr: B + 0x40 + [0, 8, 4, 12][oi] + cho, data: scaleTL(op[5], s.vol127, tlMode) });
+            });
+            appliedVol = s.vol127;
+          }
+          if (s.pan !== appliedPan) {
+            ops.push({ tick: tick + s.dt, addr: B + 0xB4 + cho, data: this.monoPan ? 0xC0 : (s.pan === 1 ? 0x80 : s.pan === 2 ? 0x40 : 0xC0) });
+            appliedPan = s.pan;
+          }
+        }
+      }
     }
     return ops;
   }
@@ -404,6 +427,18 @@ export class YM2608Driver {
       const ssgVol127 = ev.vStep !== null && ev.vStep !== undefined ? Math.trunc(ev.vStep * 127 / 15) : (ev.vol127 ?? 127);
       const vol4 = Math.trunc(15 * ssgVol127 / 127);
       const sp = ev.spEnv;
+      // v36: tie state steps (compiler stateSteps) -- the genuine
+      // sequencer's setVolume on the sounding note. While a soft
+      // envelope owns the volume, setVolume only updates the
+      // m_iVolume the envelope scales (an ssgEnvVol sidecar; the
+      // register itself is not written, exactly as in
+      // MdlDrvSSG::setVolume); with the envelope off it writes the
+      // volume register directly (the else branch below).
+      const stepVol127 = (s) => s.vStep !== null && s.vStep !== undefined ? Math.trunc(s.vStep * 127 / 15) : (s.vol127 ?? 127);
+      const pushEnvVolSteps = () => {
+        if (ev.stateSteps) for (const s of ev.stateSteps)
+          ops.push({ tick: tick + s.dt, type: 'ssgEnvVol', ch: ssgCh, vol127: stepVol127(s) });
+      };
       if (sp && (sp.mode === 1 || sp.mode === 3)) {
         // ES hardware envelope at key-on (MdlDrvSSG::onKey):
         // shape register 0x0D = (type % 8) + 8; the volume register
@@ -433,6 +468,7 @@ export class YM2608Driver {
         //   type >= 2: the fixed envelope only.
         // offKey writes volume 0 -- the shared gate op below.
         ops.push({ tick, type: 'ssgEnv', ch: ssgCh, env: [31, 64, sp.p2, 127, 15], vol127: ssgVol127, gateTicks: Math.round(ev.gate) });
+        pushEnvVolSteps(); // the fixed soft envelope reads m_iVolume live, as in the genuine driver
         if (sp.typ === 0) {
           ops.push({ tick, type: 'ssgMixerCh', ch: ssgCh, mode: 1 });
           ops.push({ tick, addr: periodAddrF, data: 0 });
@@ -453,6 +489,7 @@ export class YM2608Driver {
         if (ev.envInt !== undefined) envOp.envInt = ev.envInt; // ESP (v26)
         ops.push(envOp);
         ops.push({ tick, addr: volAddr, data: 0 }); // env drives volume; start silent
+        pushEnvVolSteps();
       } else {
         ops.push({ tick, type: 'ssgEnv', ch: ssgCh, env: null });
         ops.push({ tick, addr: volAddr, data: vol4 });
@@ -465,6 +502,10 @@ export class YM2608Driver {
           const v = Math.max(0, Math.min(127, ssgVol127 + s.offset));
           ops.push({ tick: tick + s.dt, addr: volAddr, data: Math.trunc(15 * v / 127) });
         }
+        // v36: tie state steps with the envelope off -- setVolume
+        // writes the register at each segment boundary.
+        if (ev.stateSteps) for (const s of ev.stateSteps)
+          ops.push({ tick: tick + s.dt, addr: volAddr, data: Math.trunc(15 * stepVol127(s) / 127) });
       }
       ops.push({ tick: tick + Math.max(1, Math.round(ev.gate)), addr: volAddr, data: 0 });
       if (ev.lfo && ev.lfo.type === 1) {
