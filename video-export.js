@@ -50,14 +50,28 @@
 // the roll and the monitor, matching what the soundtrack does.
 // The MP4 muxer, the audio path, the loop rule and the
 // completion guard are untouched by this style.
+//
+// v37 (2027-01-02): every MP4 export now opens with an eyecatch
+// (title card) of about 2.5 s BEFORE the song starts — the
+// design the user approved from the proposal mock (dark field,
+// neon frame, "WEB版 MMLDRV PLAYER" brand line, the glowing song
+// title in the centre, a divider and the chip names under it,
+// spectrum-style bars along the bottom). The eyecatch is silent:
+// the soundtrack gains the same length of leading silence, so
+// the song's audio starts exactly when the main visuals do and
+// A/V sync is preserved. Total length = eyecatch + the previous
+// main length; the loop budget and the tail fade apply to the
+// main part only, and the WAV export is unaffected. The title
+// comes from the compiled song's |"..." header, else the loaded
+// file name without its extension (resolveEyecatchTitle).
 
-import { APP_VERSION } from './version.js?v=v36';
+import { APP_VERSION } from './version.js?v=v37';
 import {
   EXPORT_SAMPLE_RATE, loadEngineClass, renderSongToPcm,
   applyFadeOut, audibleFrames, loopBudget,
-} from './wav-export.js?v=v36';
-import { Mp4Muxer } from './mp4-muxer.js?v=v36';
-import { tickToSec } from './compiler.js?v=v36';
+} from './wav-export.js?v=v37';
+import { Mp4Muxer } from './mp4-muxer.js?v=v37';
+import { tickToSec } from './compiler.js?v=v37';
 
 // Generation marker (same pattern as wav-export, v19): app.js
 // compares this against its own APP_VERSION before every video
@@ -747,6 +761,189 @@ export function drawUnifiedFrame(g, W, H, view) {
   drawUnifiedProgress(g, X, Y, sy, view, u);
 }
 
+// ---------- eyecatch (v37): the opening title card ----------
+// Pure planning + drawing, Node-testable like the rest of this
+// module. The exporter prepends eyecatchPlan(fps).frames video
+// frames and the matching count of silent audio frames, so the
+// song itself (frames, PCM, loop budget, fade) is bit-for-bit
+// the export it always was, just shifted later in the file.
+export const EYECATCH_SECONDS = 2.5;
+export const EYECATCH_FADE_IN_SECONDS = 0.7;
+export const EYECATCH_CROSSFADE_SECONDS = 0.5;
+
+export function eyecatchFrameCount(fps) {
+  return Math.max(1, Math.round(EYECATCH_SECONDS * fps));
+}
+
+// The eyecatch's extent in the three units the exporter juggles:
+// video frames (at the chosen fps), seconds (frames / fps — the
+// canonical length, so video and audio agree exactly), and
+// silent PCM frames at the export sample rate.
+export function eyecatchPlan(fps, sampleRate = EXPORT_SAMPLE_RATE) {
+  const frames = eyecatchFrameCount(fps);
+  const seconds = frames / fps;
+  return { frames, seconds, silenceFrames: Math.round(seconds * sampleRate) };
+}
+
+// Animation phases at eyecatch-local time t (seconds): the
+// title fades / slides in over the first EYECATCH_FADE_IN_SECONDS
+// (ease-out cubic), holds, then crossfades into the main visuals
+// over the last EYECATCH_CROSSFADE_SECONDS. inP drives the
+// card's own elements; outP is how far the card has dissolved
+// (the exporter draws the song's first frame underneath while
+// outP > 0, and the card is drawn at master alpha 1 - outP).
+export function eyecatchPhaseAt(t, dur = EYECATCH_SECONDS) {
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+  const x = clamp01(t / EYECATCH_FADE_IN_SECONDS);
+  return {
+    inP: 1 - Math.pow(1 - x, 3),
+    outP: clamp01((t - (dur - EYECATCH_CROSSFADE_SECONDS)) / EYECATCH_CROSSFADE_SECONDS),
+  };
+}
+
+// Title resolution, in order: the compiled song's |"..." title,
+// the loaded file's name without directory / extension, the
+// caller-supplied fallback (the export options' title), and
+// finally a fixed placeholder so the card never renders blank.
+export function resolveEyecatchTitle(song, fileName, fallbackTitle) {
+  const t = song && typeof song.title === 'string' ? song.title.trim() : '';
+  if (t) return t;
+  if (fileName) {
+    const base = String(fileName).split(/[\\/]/).pop().replace(/\.[^.]*$/, '').trim();
+    if (base) return base;
+  }
+  const f = typeof fallbackTitle === 'string' ? fallbackTitle.trim() : '';
+  if (f) return f;
+  return 'UNTITLED';
+}
+
+// The chip line under the title: the song's module chip names
+// in module order, duplicates removed ("YM2151 + YM2608 + SPW").
+export function eyecatchChipText(built) {
+  const seen = [];
+  for (const m of (built && built.modules) || [])
+    if (m && m.chip && !seen.includes(m.chip)) seen.push(m.chip);
+  return seen.join(' + ');
+}
+
+// Deterministic pseudo-random in [0,1) for the decorative bars
+// (same bar pattern on every frame and every machine).
+function eyecatchBarRand(i) {
+  const x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+// Draw one eyecatch frame. view.eyecatch = { title, chips, t,
+// dur } with t / dur in eyecatch-local seconds. Drawn in the
+// unified style's 960x540 reference coordinates. Like the
+// unified style there is no shadowBlur: the title's neon glow
+// is layered alpha passes at small offsets. When the phase's
+// outP > 0 the caller draws the main frame first and this card
+// is laid over it at master alpha (1 - outP) — a crossfade.
+export function drawEyecatchFrame(g, W, H, view) {
+  const ec = (view && view.eyecatch) || {};
+  const title = ec.title || '';
+  const chips = ec.chips || '';
+  const dur = ec.dur || EYECATCH_SECONDS;
+  const { inP, outP } = eyecatchPhaseAt(ec.t || 0, dur);
+  const A = 1 - outP;
+  const sx = W / 960, sy = H / 540;
+  const X = (v) => v * sx, Y = (v) => v * sy;
+  g.save();
+  g.textBaseline = 'alphabetic';
+  // background: deep navy field with a soft indigo glow
+  // behind the centre (the approved mock's look)
+  const bg = g.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#0d1531');
+  bg.addColorStop(0.55, '#070b1d');
+  bg.addColorStop(1, '#04060f');
+  g.globalAlpha = A;
+  g.fillStyle = bg;
+  g.fillRect(0, 0, W, H);
+  if (typeof g.createRadialGradient === 'function') {
+    const rg = g.createRadialGradient(W / 2, H * 0.44, 10, W / 2, H * 0.44, W * 0.55);
+    rg.addColorStop(0, 'rgba(88,80,220,0.20)');
+    rg.addColorStop(1, 'rgba(88,80,220,0)');
+    g.fillStyle = rg;
+    g.fillRect(0, 0, W, H);
+  }
+  // neon frame: a wide faint pass under a thin bright pass
+  const fx = X(26), fy = Y(26), fw = W - X(52), fh = H - Y(52);
+  const frameGrad = g.createLinearGradient(fx, 0, fx + fw, 0);
+  frameGrad.addColorStop(0, '#40e0ff');
+  frameGrad.addColorStop(0.5, '#818cf8');
+  frameGrad.addColorStop(1, '#ff5fd2');
+  g.strokeStyle = frameGrad;
+  g.globalAlpha = 0.22 * A;
+  g.lineWidth = Math.max(2, Y(5));
+  rrPath(g, fx, fy, fw, fh, X(10)); g.stroke();
+  g.globalAlpha = 0.9 * A;
+  g.lineWidth = Math.max(1, Y(1.6));
+  rrPath(g, fx, fy, fw, fh, X(10)); g.stroke();
+  // spectrum-style bars along the bottom: fixed pattern,
+  // gently breathing, rising with the fade-in
+  const bars = 48, bx0 = X(70), bx1 = W - X(70), base = Y(492);
+  const barGrads = [
+    ['#40e0ff', '#0066ff'], ['#ff5fd2', '#8a2be2'], ['#ffe95f', '#ff7b00'],
+  ].map(([c0, c1]) => {
+    const gr = g.createLinearGradient(0, base - Y(120), 0, base);
+    gr.addColorStop(0, c0); gr.addColorStop(1, c1);
+    return gr;
+  });
+  const bw = (bx1 - bx0) / bars;
+  for (let i = 0; i < bars; i++) {
+    const r = eyecatchBarRand(i);
+    const breathe = 0.84 + 0.16 * Math.sin((ec.t || 0) * 2.2 + i * 0.55);
+    const bh = Y(8) + r * Y(104) * breathe * inP;
+    g.globalAlpha = 0.75 * A;
+    g.fillStyle = barGrads[Math.floor(r * 3) % 3];
+    g.fillRect(bx0 + i * bw + 1, base - bh, Math.max(1, bw - 2), bh);
+  }
+  g.textAlign = 'center';
+  // brand line (top centre, letter-spaced, cyan)
+  const brandP = Math.max(0, Math.min(1, ((ec.t || 0) - 0.15) / 0.6));
+  g.globalAlpha = brandP * A;
+  g.fillStyle = '#40e0ff';
+  g.font = `600 ${Math.max(1, Math.round(15 * sy))}px system-ui, sans-serif`;
+  g.fillText('WEB版 MMLDRV PLAYER'.split('').join('\u2009'), W / 2, Y(118));
+  // title: glow passes (magenta vertical, cyan vertical) then
+  // the white core; slides up 18 ref-px while fading in
+  let tSize = 58;
+  g.font = `800 ${Math.round(tSize * sy)}px system-ui, sans-serif`;
+  while (tSize > 20 && g.measureText(title).width > W * 0.84) {
+    tSize -= 4;
+    g.font = `800 ${Math.round(tSize * sy)}px system-ui, sans-serif`;
+  }
+  const tY = Y(272) + (1 - inP) * Y(18);
+  g.globalAlpha = 0.38 * inP * A;
+  g.fillStyle = '#ff5fd2';
+  g.fillText(title, W / 2, tY + Y(2.4));
+  g.fillText(title, W / 2, tY - Y(2.4));
+  g.fillStyle = '#40e0ff';
+  g.fillText(title, W / 2 + X(2.4), tY);
+  g.fillText(title, W / 2 - X(2.4), tY);
+  g.globalAlpha = inP * A;
+  g.fillStyle = '#ffffff';
+  g.fillText(title, W / 2, tY);
+  // divider
+  const dGrad = g.createLinearGradient(W / 2 - X(170), 0, W / 2 + X(170), 0);
+  dGrad.addColorStop(0, 'rgba(255,95,210,0)');
+  dGrad.addColorStop(0.5, '#ff5fd2');
+  dGrad.addColorStop(0.75, '#40e0ff');
+  dGrad.addColorStop(1, 'rgba(64,224,255,0)');
+  g.globalAlpha = inP * A;
+  g.fillStyle = dGrad;
+  g.fillRect(W / 2 - X(170), Y(302), X(340), Math.max(1, Y(2)));
+  // chip line
+  if (chips) {
+    g.fillStyle = '#aebadd';
+    g.font = `500 ${Math.max(1, Math.round(17 * sy))}px system-ui, sans-serif`;
+    g.fillText(chips.split('').join('\u2009'), W / 2, Y(340));
+  }
+  g.restore();
+  g.textAlign = 'left';
+}
+
 // ---------- frame drawing (Canvas2D-like context) ----------
 // view: { style, title, fileName, timeText, loopText, progress,
 //         loopFrom (0..1|null), bands, wave, channels }
@@ -909,10 +1106,20 @@ export async function exportSongToMp4({
   const roll = style === 'unified' ? buildRollNotes(timeline, song, pcm.budget) : null;
   const moduleText = videoModuleText(built);
   const metaText = videoMetaText(width, fps);
-  const totalFrames = Math.max(1, Math.ceil(pcm.seconds * fps));
+  // Eyecatch (v37): eye.frames silent title-card frames lead
+  // the file; the song's own frames follow unchanged. All
+  // totals (frame count, seconds, progress, loop marker) are
+  // on the FULL timeline; the song-relative position stays
+  // what drives the visuals and the playhead model.
+  const eye = eyecatchPlan(fps, sr);
+  const eyeTitle = resolveEyecatchTitle(song, fileName, title);
+  const eyeChips = eyecatchChipText(built);
+  const songFrames = Math.max(1, Math.ceil(pcm.seconds * fps));
+  const totalFrames = eye.frames + songFrames;
+  const totalSeconds = eye.seconds + pcm.seconds;
   const frameDurUs = (i) => Math.round((i + 1) * 1e6 / fps) - Math.round(i * 1e6 / fps);
   const loopFrom = pcm.budget.hasLoop
-    ? tickToSec(song, pcm.budget.loopStartTick) / pcm.seconds : null;
+    ? (eye.seconds + tickToSec(song, pcm.budget.loopStartTick)) / totalSeconds : null;
 
   const mux = new Mp4Muxer();
   const vt = mux.addVideoTrack({
@@ -1013,13 +1220,24 @@ export async function exportSongToMp4({
     const m = Math.floor(sec / 60), s = sec - m * 60;
     return `${m}:${s.toFixed(1).padStart(4, '0')}`;
   };
+  // The audio stream is the eyecatch's silence followed by the
+  // song PCM (v37): stream frame s < eye.silenceFrames is 0,
+  // beyond that it is pcm frame (s - eye.silenceFrames). The
+  // AudioData timestamps are stream positions, so the song
+  // starts exactly at the eyecatch's end in both tracks.
+  const totalAudioFrames = eye.silenceFrames + pcm.frames;
   let audioFed = 0;
   const feedAudioUpTo = (frameLimit) => {
-    while (audioFed < pcm.frames && audioFed < frameLimit) {
-      const n = Math.min(1024, pcm.frames - audioFed);
+    while (audioFed < totalAudioFrames && audioFed < frameLimit) {
+      const n = Math.min(1024, totalAudioFrames - audioFed);
       const buf = new Float32Array(n * 2);
-      buf.set(pcm.left.subarray(audioFed, audioFed + n), 0);
-      buf.set(pcm.right.subarray(audioFed, audioFed + n), n);
+      const s0 = Math.max(audioFed, eye.silenceFrames);
+      const s1 = Math.min(audioFed + n, totalAudioFrames);
+      if (s1 > s0) {
+        const src = s0 - eye.silenceFrames, dst = s0 - audioFed, cnt = s1 - s0;
+        buf.set(pcm.left.subarray(src, src + cnt), dst);
+        buf.set(pcm.right.subarray(src, src + cnt), n + dst);
+      }
       const ad = new AudioData({
         format: 'f32-planar', sampleRate: sr, numberOfFrames: n,
         numberOfChannels: 2, timestamp: Math.round(audioFed * 1e6 / sr),
@@ -1031,6 +1249,43 @@ export async function exportSongToMp4({
     }
   };
 
+  // One main-part frame at song-relative time tSec. The clock
+  // text and the progress bar run on the FULL timeline
+  // (eyecatch included); everything visual is song-relative.
+  const buildSongView = (tSec) => {
+    const center = Math.round(tSec * sr);
+    const view = {
+      style, title, fileName,
+      timeText: `${fmtT(eye.seconds + tSec)} / ${fmtT(totalSeconds)}`,
+      loopText: pcm.budget.hasLoop ? `LOOP x${loopCount}` : '',
+      progress: totalSeconds > 0 ? (eye.seconds + tSec) / totalSeconds : 0,
+      loopFrom,
+    };
+    if (style === 'unified') {
+      const tick = displayTickAt(song, pcm.budget, tSec);
+      view.unified = {
+        roll, tSec,
+        states: channelStatesAt(timeline, tick),
+        moduleMuted: options.moduleMuted || null,
+        bands: computeBands(pcm.left, pcm.right, center, sr),
+        // Oscilloscope: a 50 ms window of the rendered PCM
+        // centred on the frame (the mock draws it from the
+        // real waveform, so the picture follows the song).
+        scope: computeWaveform(pcm.left, pcm.right,
+          Math.max(0, center - Math.round(sr / 40)), Math.round(sr / 20), 122),
+        bpm: tempoAtTick(song, tick),
+        moduleText, metaText,
+      };
+    } else if (style === 'wave') {
+      view.wave = computeWaveform(pcm.left, pcm.right, Math.floor(tSec * sr), Math.ceil(sr / fps), 256);
+    } else if (style === 'grid') {
+      view.channels = channelStatesAt(timeline, displayTickAt(song, pcm.budget, tSec));
+    } else {
+      view.bands = computeBands(pcm.left, pcm.right, center, sr);
+    }
+    return view;
+  };
+
   try {
     for (let i = 0; i < totalFrames; i++) {
       if (encError) throw encError;
@@ -1039,38 +1294,19 @@ export async function exportSongToMp4({
         try { aenc.close(); } catch { /* ignore */ }
         return { cancelled: true };
       }
-      const tSec = i / fps;
-      const center = Math.round(tSec * sr);
-      const view = {
-        style, title, fileName,
-        timeText: `${fmtT(tSec)} / ${fmtT(pcm.seconds)}`,
-        loopText: pcm.budget.hasLoop ? `LOOP x${loopCount}` : '',
-        progress: pcm.seconds > 0 ? tSec / pcm.seconds : 0,
-        loopFrom,
-      };
-      if (style === 'unified') {
-        const tick = displayTickAt(song, pcm.budget, tSec);
-        view.unified = {
-          roll, tSec,
-          states: channelStatesAt(timeline, tick),
-          moduleMuted: options.moduleMuted || null,
-          bands: computeBands(pcm.left, pcm.right, center, sr),
-          // Oscilloscope: a 50 ms window of the rendered PCM
-          // centred on the frame (the mock draws it from the
-          // real waveform, so the picture follows the song).
-          scope: computeWaveform(pcm.left, pcm.right,
-            Math.max(0, center - Math.round(sr / 40)), Math.round(sr / 20), 122),
-          bpm: tempoAtTick(song, tick),
-          moduleText, metaText,
-        };
-      } else if (style === 'wave') {
-        view.wave = computeWaveform(pcm.left, pcm.right, Math.floor(tSec * sr), Math.ceil(sr / fps), 256);
-      } else if (style === 'grid') {
-        view.channels = channelStatesAt(timeline, displayTickAt(song, pcm.budget, tSec));
+      if (i < eye.frames) {
+        // Eyecatch frame. During the closing crossfade the
+        // song's first frame is drawn underneath and the card
+        // dissolves over it.
+        const tEye = i / fps;
+        if (eyecatchPhaseAt(tEye, eye.seconds).outP > 0)
+          drawVideoFrame(g, width, height, buildSongView(0));
+        drawEyecatchFrame(g, width, height, {
+          eyecatch: { title: eyeTitle, chips: eyeChips, t: tEye, dur: eye.seconds },
+        });
       } else {
-        view.bands = computeBands(pcm.left, pcm.right, center, sr);
+        drawVideoFrame(g, width, height, buildSongView((i - eye.frames) / fps));
       }
-      drawVideoFrame(g, width, height, view);
       const vf = new VideoFrame(canvas, {
         timestamp: Math.round(i * 1e6 / fps),
         duration: frameDurUs(i),
@@ -1084,7 +1320,7 @@ export async function exportSongToMp4({
         await yieldNow();
       }
     }
-    feedAudioUpTo(pcm.frames);
+    feedAudioUpTo(totalAudioFrames);
     await venc.flush();
     await aenc.flush();
     if (encError) throw encError;
@@ -1095,26 +1331,30 @@ export async function exportSongToMp4({
   // Correct the last AAC sample's duration: every AU was booked
   // as 1024 samples, but the final AU may cover fewer (and the
   // encoder may pad). Clamp the audio track's total to the fed
-  // frame count so the track duration matches the soundtrack.
+  // frame count (eyecatch silence + song) so the track duration
+  // matches the full soundtrack.
   if (at.samples.length) {
     const booked = at.samples.length * 1024;
     const last = at.samples[at.samples.length - 1];
-    last.duration = Math.max(1, last.duration - (booked - pcm.frames));
+    last.duration = Math.max(1, last.duration - (booked - totalAudioFrames));
   }
   // Completion guard (v22): both tracks must be present and the
   // encoder-reported audio length must cover the video — a silent
   // or truncated soundtrack fails the export instead of shipping.
+  // Lengths are the FULL totals (eyecatch + song) on both sides.
   assertExportComplete({
     videoSamples: vt.samples.length,
     audioSamples: at.samples.length,
     audioSeconds: audioDurationUs / 1e6,
-    videoSeconds: pcm.seconds,
+    videoSeconds: totalSeconds,
   });
   if (onProgress) onProgress(0.99);
   const data = mux.finalize();
   if (onProgress) onProgress(1);
   return {
-    data, seconds: pcm.seconds, frames: totalFrames,
+    data, seconds: totalSeconds, songSeconds: pcm.seconds,
+    eyecatchSeconds: eye.seconds, eyecatchFrames: eye.frames,
+    frames: totalFrames,
     width, height, fps, videoSamples: vt.samples.length, audioSamples: at.samples.length,
     audioAdtsStripped,
   };

@@ -8,11 +8,11 @@
 // data is an ArrayBuffer (browser) or Buffer (Node) holding the raw
 // .wav / .mpd file bytes.
 
-import { compileMML } from './compiler.js?v=v36';
-import { buildSongOps } from './song-builder.js?v=v36';
-import { decodeSampleFile } from './mpd.js?v=v36';
-import { convertSampleForAdpcm } from './adpcm.js?v=v36';
-import { sppcmNoiseSample } from './sppcm-device.js?v=v36';
+import { compileMML } from './compiler.js?v=v37';
+import { buildSongOps } from './song-builder.js?v=v37';
+import { decodeSampleFile } from './mpd.js?v=v37';
+import { convertSampleForAdpcm } from './adpcm.js?v=v37';
+import { sppcmNoiseSample } from './sppcm-device.js?v=v37';
 
 // Compile + build. Throws on hard failures; soft problems are in
 // song.diagnostics (unsupported-command counts and notes).

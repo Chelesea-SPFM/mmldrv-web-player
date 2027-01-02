@@ -14,23 +14,23 @@
 // moduleGains + live 'moduleGain' messages, applied in the worklet
 // on top of whichever staging is in effect).
 
-import { tickToSec } from './compiler.js?v=v36';
-import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v36';
-import { highlightText, markSelection } from './editor-highlight.js?v=v36';
-import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v36';
-import { createEditorSync, editorChannelName } from './editor-sync.js?v=v36';
-import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v36';
-import * as playerRemoteModule from './player-remote.js?v=v36';
-import { APP_VERSION } from './version.js?v=v36';
-import { mixGainsFor } from './mix-gains.js?v=v36';
-import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v36';
-import { encodeSjis } from './sjis-encode.js?v=v36';
-import { createStoreZip } from './zip-store.js?v=v36';
-import { loadSongGains, saveSongGains, parseSavedGains } from './gain-store.js?v=v36';
-import * as wavExportModule from './wav-export.js?v=v36';
-import * as videoExportModule from './video-export.js?v=v36';
-import * as followModule from './follow.js?v=v36';
-import * as editorHighlightModule from './editor-highlight.js?v=v36';
+import { tickToSec } from './compiler.js?v=v37';
+import { compileSong, resolveSamples, workletChannels, workletSamples, classifyInputFile, usedSampleEntries } from './prepare.js?v=v37';
+import { highlightText, markSelection } from './editor-highlight.js?v=v37';
+import { findAllMatches, pickNextIndex, pickPrevIndex, replaceAllText, expandReplacement } from './editor-search.js?v=v37';
+import { createEditorSync, editorChannelName } from './editor-sync.js?v=v37';
+import { createEditorRemote, editorRemoteChannelName } from './editor-remote.js?v=v37';
+import * as playerRemoteModule from './player-remote.js?v=v37';
+import { APP_VERSION } from './version.js?v=v37';
+import { mixGainsFor } from './mix-gains.js?v=v37';
+import { extractZipEntries, inflateRawViaDecompressionStream } from './zip-extract.js?v=v37';
+import { encodeSjis } from './sjis-encode.js?v=v37';
+import { createStoreZip } from './zip-store.js?v=v37';
+import { loadSongGains, saveSongGains, parseSavedGains } from './gain-store.js?v=v37';
+import * as wavExportModule from './wav-export.js?v=v37';
+import * as videoExportModule from './video-export.js?v=v37';
+import * as followModule from './follow.js?v=v37';
+import * as editorHighlightModule from './editor-highlight.js?v=v37';
 
 const $ = (id) => document.getElementById(id);
 // Version display (user request, 2026-12-23): the current edition
@@ -2122,7 +2122,7 @@ wire('downloadBundle', 'click', () => {
 // ---------- playback ----------
 async function ensureNode() {
   if (node) return;
-  await ctx.audioWorklet.addModule('worklet.js?v=v36');
+  await ctx.audioWorklet.addModule('worklet.js?v=v37');
   node = new AudioWorkletNode(ctx, 'mmldrv-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   gainNode = ctx.createGain();
   gainNode.gain.value = $('vol').value / 100;
@@ -2205,11 +2205,11 @@ async function startPlayback() {
   await ctx.resume();
   await ensureNode();
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v36')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v37')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v36')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v37')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
   const readyP = new Promise(res => { readyWaiter = res; });
@@ -2591,11 +2591,11 @@ function wavExportStale() {
 // the init message just the same.
 async function fetchWasmBytes() {
   if (!ensureNode.wasmBinary) {
-    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v36')).arrayBuffer(); }
+    try { ensureNode.wasmBinary = await (await fetch('ymfm.wasm?v=v37')).arrayBuffer(); }
     catch { ensureNode.wasmBinary = null; }
   }
   if (!ensureNode.fmgenWasmBinary) {
-    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v36')).arrayBuffer(); }
+    try { ensureNode.fmgenWasmBinary = await (await fetch('fmgen.wasm?v=v37')).arrayBuffer(); }
     catch { ensureNode.fmgenWasmBinary = null; }
   }
 }
@@ -2703,7 +2703,7 @@ function updateExportSpecs() {
   if (pvS && videoExportModule.VIDEO_STYLE_LABELS)
     pvS.textContent = videoExportModule.VIDEO_STYLE_LABELS[expState.style] || '';
   const vSpec = $('videoSpec'), aSpec = $('audioSpec');
-  let lenText = '—', vSize = '—', aSize = '—';
+  let lenText = '—', vLenText = '—', vSize = '—', aSize = '—';
   if (current) {
     const b = songLoopBudget(expState.loops, expState.fade);
     if (b) {
@@ -2713,13 +2713,19 @@ function updateExportSpecs() {
         : `約 ${fmtSec(b.songSec)}（1パス＋余韻）`;
       const vbps = typeof videoExportModule.videoBitrateFor === 'function'
         ? videoExportModule.videoBitrateFor(w, h, expState.fps) : 8000000;
-      vSize = fmtMB((vbps + 192000) * seconds / 8);
+      // v37: the MP4 opens with the eyecatch (title card), so
+      // the video's length / size estimates include it. The WAV
+      // figures stay on the song alone.
+      const eyeSec = typeof videoExportModule.EYECATCH_SECONDS === 'number'
+        ? videoExportModule.EYECATCH_SECONDS : 0;
+      vLenText = `約 ${fmtSec(seconds + eyeSec)}（冒頭アイキャッチ ${eyeSec} 秒を含む）`;
+      vSize = fmtMB((vbps + 192000) * (seconds + eyeSec) / 8);
       aSize = fmtMB(seconds * 44100 * 4 + 44);
     }
   }
   if (vSpec) vSpec.innerHTML =
     `<div><span>解像度</span><b>${w} × ${h} (${resLabel})</b></div>` +
-    `<div><span>長さ</span><b>${lenText}</b></div>` +
+    `<div><span>長さ</span><b>${vLenText}</b></div>` +
     `<div><span>音声</span><b>AAC 192kbps / 44.1kHz</b></div>` +
     `<div><span>想定サイズ</span><b>${vSize}</b></div>`;
   if (aSpec) aSpec.innerHTML =

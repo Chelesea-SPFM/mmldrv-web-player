@@ -50,8 +50,8 @@
 // adpcm.js) and decoded by the OPNB core adapter (engine/
 // opnb-core.js); the ops below carry file references, like SPW.
 
-import { YM2608Driver } from './ym2608.js?v=v36';
-import { pitchEvents, tremoloSteps, ticksPerMsAt } from './ym2151.js?v=v36';
+import { YM2608Driver } from './ym2608.js?v=v37';
+import { pitchEvents, tremoloSteps, ticksPerMsAt } from './ym2151.js?v=v37';
 
 export class YM2203Driver extends YM2608Driver {
   constructor(moduleNo) {
